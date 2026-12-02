@@ -63,15 +63,6 @@ impl fmt::Display for Error {
     }
 }
 
-/// `strerror` text without Rust's ` (os error N)` suffix.
-pub fn io_message(e: &std::io::Error) -> String {
-    let s = e.to_string();
-    match s.find(" (os error ") {
-        Some(i) => s[..i].to_string(),
-        None => s,
-    }
-}
-
 /// How `kadm5_init` gets its credentials.
 pub enum Auth {
     /// `kadm5_init_with_creds`: an existing service ticket in the cache.
