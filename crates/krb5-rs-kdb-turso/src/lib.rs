@@ -25,7 +25,7 @@ mod replica;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use replica::{ReplicaMetrics, ReplicaStatus, TursoRebuild, TursoReplica};
+pub use replica::{ReplicaStatus, TursoRebuild, TursoReplica};
 
 /// A hook called at named points of a write (tests inject failures there).
 #[derive(Clone, Default)]

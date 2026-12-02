@@ -3,7 +3,6 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use tokio::sync::RwLock as AsyncRwLock;
@@ -33,25 +32,6 @@ const CURRENT_FILE: &str = "CURRENT";
 const INITIAL_FILE: &str = "replica-initial.db";
 
 type BoxFut<'a, R> = Pin<Box<dyn Future<Output = Result<R, TxError>> + Send + 'a>>;
-
-/// Counters for observability (a metrics hook).
-#[derive(Debug, Default)]
-pub struct ReplicaMetrics {
-    apply_retries: AtomicU64,
-    auth_retries: AtomicU64,
-}
-
-impl ReplicaMetrics {
-    /// Times a replication write was retried after an MVCC conflict.
-    pub fn apply_retries(&self) -> u64 {
-        self.apply_retries.load(Ordering::Relaxed)
-    }
-
-    /// Times an authentication-state write was retried after a conflict.
-    pub fn auth_retries(&self) -> u64 {
-        self.auth_retries.load(Ordering::Relaxed)
-    }
-}
 
 /// What [`TursoReplica::status`] reports.
 #[derive(Debug, Clone)]
@@ -85,7 +65,6 @@ struct Shared {
     current: RwLock<Arc<Inner>>,
     auth_state_writes: AsyncRwLock<()>,
     pending: Mutex<Vec<Pending>>,
-    metrics: ReplicaMetrics,
     last_apply_error: Mutex<Option<String>>,
 }
 
@@ -174,7 +153,6 @@ impl TursoReplica {
             current: RwLock::new(inner),
             auth_state_writes: AsyncRwLock::new(()),
             pending: Mutex::new(Vec::new()),
-            metrics: ReplicaMetrics::default(),
             last_apply_error: Mutex::new(None),
         }));
         this.remove_orphans(&name);
@@ -218,19 +196,9 @@ impl TursoReplica {
         Arc::clone(&self.0.current.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// The directory holding the replica.
-    pub fn path(&self) -> &Path {
-        &self.0.dir
-    }
-
     /// The database file currently served.
     pub fn current_database(&self) -> PathBuf {
         self.current().path.clone()
-    }
-
-    /// Retry and other counters.
-    pub fn metrics(&self) -> &ReplicaMetrics {
-        &self.0.metrics
     }
 
     /// Delete database files of replaced databases that no reader holds any
@@ -247,12 +215,7 @@ impl TursoReplica {
 
     /// Run `body` in a `BEGIN CONCURRENT` transaction, retrying conflicts
     /// with bounded exponential backoff.
-    async fn write_tx<R, F>(
-        &self,
-        inner: &Inner,
-        retries: &AtomicU64,
-        mut body: F,
-    ) -> Result<R, StoreError>
+    async fn write_tx<R, F>(&self, inner: &Inner, mut body: F) -> Result<R, StoreError>
     where
         R: Send,
         F: for<'a> FnMut(&'a Connection) -> BoxFut<'a, R> + Send,
@@ -275,7 +238,6 @@ impl TursoReplica {
                     let _ = conn.execute("ROLLBACK", ()).await;
                     let conflict = matches!(&e, TxError::Turso(t) if is_conflict(t));
                     if conflict && attempt < opts.max_retries {
-                        retries.fetch_add(1, Ordering::Relaxed);
                         tokio::time::sleep(backoff(
                             attempt,
                             opts.retry_base_delay,
@@ -317,7 +279,7 @@ impl TursoReplica {
 
         for chunk in rows.chunks(1000) {
             let chunk = Arc::new(chunk.to_vec());
-            self.write_tx(to, &self.0.metrics.auth_retries, |conn| {
+            self.write_tx(to, |conn| {
                 let chunk = Arc::clone(&chunk);
                 Box::pin(async move {
                     for (realm, name, fail_count, last_failed, last_success) in chunk.iter() {
@@ -528,7 +490,7 @@ impl AuthStateStore for TursoReplica {
         let _guard = self.0.auth_state_writes.read().await;
         let inner = self.current();
         let (key, realm, update) = (key, realm.to_string(), *update);
-        self.write_tx(&inner, &self.0.metrics.auth_retries, |conn| {
+        self.write_tx(&inner, |conn| {
             let (key, realm) = (key.clone(), realm.clone());
             Box::pin(async move {
                 let params = || vec![Value::Text(realm.clone()), Value::Text(key.clone())];
@@ -596,7 +558,7 @@ impl ReplicaSink for TursoReplica {
         let fail_point = self.0.options.fail_point.clone();
         let batch = Arc::new(batch);
         let result = self
-            .write_tx(&inner, &self.0.metrics.apply_retries, |conn| {
+            .write_tx(&inner, |conn| {
                 let (batch_ref, fail_point) = (Arc::clone(&batch), fail_point.clone());
                 Box::pin(async move {
                     let (applied, skipped_stale) =
@@ -668,7 +630,7 @@ impl RebuildWriter for TursoRebuild {
         let fail_point = self.replica.0.options.fail_point.clone();
         let changes = Arc::new(changes);
         self.replica
-            .write_tx(&self.inner, &self.replica.0.metrics.apply_retries, |conn| {
+            .write_tx(&self.inner, |conn| {
                 let (changes, fail_point) = (Arc::clone(&changes), fail_point.clone());
                 Box::pin(async move {
                     apply_changes(conn, &changes, &fail_point).await?;
@@ -690,7 +652,7 @@ impl RebuildWriter for TursoRebuild {
         replica.copy_auth_state(&old_current, &inner).await?;
         let ts = snapshot_ts;
         replica
-            .write_tx(&inner, &replica.0.metrics.apply_retries, |conn| {
+            .write_tx(&inner, |conn| {
                 Box::pin(async move {
                     write_checkpoint(conn, ts, Some(ts)).await?;
                     Ok(())

@@ -639,7 +639,6 @@ async fn concurrent_writers_on_one_row_both_commit_after_retries() {
     // 80 failures, none lost to a conflict.
     let st = r.auth_state(&who, REALM).await.expect("state");
     assert_eq!(st.fail_count, 80);
-    println!("auth retries: {}", r.metrics().auth_retries());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
