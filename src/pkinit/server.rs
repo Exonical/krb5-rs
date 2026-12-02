@@ -591,19 +591,6 @@ pub fn reply(
     Ok((rep_der, key))
 }
 
-/// Encode typed e-data (TYPED-DATA ::= SEQUENCE OF { data-type [0],
-/// data-value [1] }), `encode_krb5_typed_data`.
-pub fn encode_typed_data(items: &[(i32, Vec<u8>)]) -> Vec<u8> {
-    let list: Vec<asn1::TypedData> = items
-        .iter()
-        .map(|(t, v)| asn1::TypedData {
-            data_type: *t,
-            data_value: Some(OctetString::from(v.clone())),
-        })
-        .collect();
-    rasn::der::encode(&list).unwrap_or_default()
-}
-
 /// Decode TYPED-DATA into (type, value) pairs.
 pub fn decode_typed_data(der: &[u8]) -> Option<Vec<(i32, Vec<u8>)>> {
     let list: Vec<asn1::TypedData> = rasn::der::decode(der).ok()?;
