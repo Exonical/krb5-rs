@@ -129,17 +129,6 @@ pub fn svc_cred(service_key: &EncryptionKey, session_etype: i32) -> (Credential,
     )
 }
 
-pub fn svc_cred2(service_key: &EncryptionKey, session_etype: i32) -> Credential {
-    let _ = service_key;
-    let _ = session_etype;
-    mint(
-        &random_key(18),
-        &random_key(18),
-        krbtgt(),
-        TicketFlags::RENEWABLE | TicketFlags::FORWARDABLE,
-    )
-}
-
 pub fn unwrap_step(s: InitStep) -> Option<Vec<u8>> {
     match s {
         InitStep::Complete(t) => t,
