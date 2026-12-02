@@ -11,7 +11,6 @@ use chrono::{DateTime, Utc};
 
 use super::asn1;
 use super::der::{self, tlv};
-use super::pem;
 use super::x509::{
     verify_chain_detail, verify_signature, Cert, Hash, PrivateKey, TrustStore, VerifyError,
 };
@@ -482,14 +481,6 @@ pub fn verify(
         signer: Some(signer),
         chain,
     })
-}
-
-/// Write a certificate chain and key as PEM (used by tests and tooling).
-pub fn chain_pem(chain: &[Cert]) -> String {
-    chain
-        .iter()
-        .map(|c| pem::encode("CERTIFICATE", c.der()))
-        .collect()
 }
 
 #[cfg(test)]
