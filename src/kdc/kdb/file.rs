@@ -602,33 +602,6 @@ impl FileStore {
         self.read_cache().serial
     }
 
-    /// The raw database file and its serial, from one read (writes replace
-    /// the file atomically, so the pair is consistent).
-    pub fn snapshot(&self) -> Result<(u64, Vec<u8>), StoreError> {
-        let bytes =
-            std::fs::read(&self.path).map_err(|e| err(format!("{}: {e}", self.path.display())))?;
-        let file = parse_image(&bytes)?;
-        Ok((file.serial.unwrap_or(0), bytes))
-    }
-
-    /// Check that `path` is a database for `realm` that opens under
-    /// `master` (magic, version, realm, and the K/M key check), returning
-    /// its serial.
-    pub fn verify_image(
-        path: &Path,
-        realm: &str,
-        master: &EncryptionKey,
-    ) -> Result<u64, StoreError> {
-        let store = Self::open(path, master)?;
-        if store.realm != realm {
-            return Err(err(format!(
-                "database is for realm {}, expected {realm}",
-                store.realm
-            )));
-        }
-        Ok(store.serial())
-    }
-
     /// Store `e` with its keys under the active master key; unchanged keys
     /// of `previous` keep their stored form and master key version.
     fn to_record(
@@ -2138,17 +2111,7 @@ mod tests {
             .delete(&PrincipalName::new_principal("a"), "R")
             .expect("delete");
         assert_eq!(store.serial(), 3);
-        let (serial, bytes) = store.snapshot().expect("snapshot");
-        assert_eq!(serial, 3);
-        assert_eq!(bytes, std::fs::read(&path).expect("read"));
         assert_eq!(FileStore::open(&path, &master).expect("open").serial(), 3);
-        assert_eq!(
-            FileStore::verify_image(&path, "R", &master).expect("verify"),
-            3
-        );
-        assert!(FileStore::verify_image(&path, "OTHER", &master).is_err());
-        let wrong = master_key_from_password("R", "wrong", 18).expect("key");
-        assert!(FileStore::verify_image(&path, "R", &wrong).is_err());
     }
 
     #[test]
