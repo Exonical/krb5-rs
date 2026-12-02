@@ -326,27 +326,6 @@ fn foreach_realm(
     }
 }
 
-/// The realms named by an encoded transited list, in encoded order
-/// (`t_expand -x`, chk_trans.c:283-310).
-#[cfg_attr(not(test), expect(dead_code, reason = "used by tests and diagnostics"))]
-pub(crate) fn decode_transited(
-    crealm: &[u8],
-    srealm: &[u8],
-    transit: &[u8],
-) -> Result<Vec<Vec<u8>>> {
-    let mut out = Vec::new();
-    foreach_realm(
-        &mut |r| {
-            out.push(r.to_vec());
-            Ok(())
-        },
-        crealm,
-        srealm,
-        transit,
-    )?;
-    Ok(out)
-}
-
 /// One `krbtgt/instance@realm` hop of a realm walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TgsHop {
@@ -554,6 +533,22 @@ pub(crate) fn check_transited_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The realms named by an encoded transited list, in encoded order
+    /// (`t_expand -x`, chk_trans.c:283-310).
+    fn decode_transited(crealm: &[u8], srealm: &[u8], transit: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        foreach_realm(
+            &mut |r| {
+                out.push(r.to_vec());
+                Ok(())
+            },
+            crealm,
+            srealm,
+            transit,
+        )?;
+        Ok(out)
+    }
 
     fn expand(c: &str, s: &str, t: &str) -> Result<Vec<String>> {
         let mut v: Vec<String> = decode_transited(c.as_bytes(), s.as_bytes(), t.as_bytes())?
