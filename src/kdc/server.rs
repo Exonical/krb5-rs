@@ -204,7 +204,7 @@ async fn shutdown_requested(rx: &mut Option<watch::Receiver<bool>>) {
 /// Serve UDP requests on `socket` until the socket itself fails
 /// (MIT `process_packet`, net-server.c:1130-1190). Replies longer than
 /// `max_dgram_reply_size` become KRB_ERR_RESPONSE_TOO_BIG
-/// (see [`Kdc::handle_udp`]). Per-datagram send errors are ignored.
+/// (see [`Kdc::handle_summarized`]). Per-datagram send errors are ignored.
 pub async fn serve_udp<K: KdcService>(kdc: Arc<K>, socket: UdpSocket) -> io::Result<()> {
     serve_udp_with(kdc, socket, ServeOptions::default()).await
 }
