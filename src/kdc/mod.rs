@@ -409,34 +409,10 @@ impl<S: PrincipalStore> Kdc<S> {
         }
     }
 
-    /// [`Kdc::handle`] for a UDP datagram: a reply longer than
+    /// Process one request like [`Kdc::handle`] and summarise it for
+    /// logging. For [`Transport::Udp`], a reply longer than
     /// `max_dgram_reply_size` is replaced by `KRB_ERR_RESPONSE_TOO_BIG`
-    /// (MIT `finish_dispatch`, dispatch.c:54-63).
-    pub async fn handle_udp(&self, request: &[u8]) -> Vec<u8> {
-        self.handle_udp_at(request, self.now()).await
-    }
-
-    /// [`Kdc::handle_udp`] with an injectable clock.
-    pub async fn handle_udp_at(&self, request: &[u8], now: DateTime<Utc>) -> Vec<u8> {
-        self.handle_udp_from_at(request, now, None).await
-    }
-
-    /// [`Kdc::handle_udp_at`] for a datagram from `peer`.
-    pub async fn handle_udp_from_at(
-        &self,
-        request: &[u8],
-        now: DateTime<Utc>,
-        peer: Option<std::net::SocketAddr>,
-    ) -> Vec<u8> {
-        let reply = self.handle_from_at(request, now, peer).await;
-        if reply.len() > self.config.max_dgram_reply_size {
-            return self.bare_error(KRB_ERR_RESPONSE_TOO_BIG, now);
-        }
-        reply
-    }
-
-    /// Process one request like [`Kdc::handle`] (or [`Kdc::handle_udp`] for
-    /// [`Transport::Udp`]) and summarise it for logging. A packet repeating
+    /// (MIT `finish_dispatch`, dispatch.c:54-63). A packet repeating
     /// one seen in the last two minutes gets the same reply without being
     /// processed again, or no reply (an empty one) while the first copy is
     /// still being processed (MIT `dispatch`, dispatch.c:113-141); see
@@ -1036,17 +1012,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_udp_reply_within_limit_is_unchanged() {
-        let reply = kdc(4096).handle_udp(&[1, 2, 3]).await;
+    async fn udp_reply_within_limit_is_unchanged() {
+        let (reply, _) = kdc(4096)
+            .handle_summarized(&[1, 2, 3], Transport::Udp)
+            .await;
         assert_eq!(decode(&reply).error_code, KRB_AP_ERR_MSG_TYPE);
     }
 
     #[tokio::test]
-    async fn handle_udp_oversize_reply_becomes_response_too_big() {
+    async fn udp_oversize_reply_becomes_response_too_big() {
         let k = kdc(10);
         let full = k.handle(&[1, 2, 3]).await;
         assert!(full.len() > 10);
-        let err = decode(&k.handle_udp(&[1, 2, 3]).await);
+        let (reply, _) = k.handle_summarized(&[1, 2, 3], Transport::Udp).await;
+        let err = decode(&reply);
         assert_eq!(err.error_code, KRB_ERR_RESPONSE_TOO_BIG);
         assert!(err.cname.is_none() && err.crealm.is_none());
         assert!(err.e_text.is_none() && err.e_data.is_none());
@@ -1055,9 +1034,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_udp_reply_exactly_at_limit_is_not_replaced() {
+    async fn udp_reply_exactly_at_limit_is_not_replaced() {
         let probe = kdc(4096).handle(&[1, 2, 3]).await;
-        let reply = kdc(probe.len()).handle_udp(&[1, 2, 3]).await;
+        let (reply, _) = kdc(probe.len())
+            .handle_summarized(&[1, 2, 3], Transport::Udp)
+            .await;
         assert_eq!(decode(&reply).error_code, KRB_AP_ERR_MSG_TYPE);
     }
 }
