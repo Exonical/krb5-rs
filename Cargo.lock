@@ -1934,7 +1934,6 @@ dependencies = [
  "krb5-rs-kdb-turso",
  "rand 0.10.3",
  "rustls",
- "rustls-pki-types",
  "tempfile",
  "tokio",
  "tokio-postgres",
