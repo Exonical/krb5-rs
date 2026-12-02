@@ -1039,3 +1039,86 @@ async fn s4u2proxy_second_target_gets_its_own_delegation_info() {
         .expect("decode");
     assert_eq!(di.proxy_target, "HTTP/other.s4u.realm");
 }
+
+// ------------------------------------------- gss_acquire_cred_impersonate_name
+
+#[cfg(feature = "client")]
+mod gss_impersonate {
+    use super::*;
+    use krb5_rs::ccache::{resolve, CcContext, CcCredential, Ccache};
+    use krb5_rs::client::KerberosClient;
+    use krb5_rs::gssapi::cred::{CredUsage, GssCred};
+    use krb5_rs::gssapi::GssError;
+    use krb5_rs::transport::KdcTransport;
+
+    struct Local(Arc<Fix>);
+
+    impl KdcTransport for Local {
+        async fn send_recv(&self, _realm: &str, message: &[u8]) -> Result<Vec<u8>, Krb5Error> {
+            Ok(self.0.kdc.handle(message).await)
+        }
+    }
+
+    fn gss_major(r: Result<GssCred, Krb5Error>) -> Option<GssError> {
+        match r {
+            Err(Krb5Error::Gss(g)) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// gss_acquire_cred_impersonate_name (s4u_gss_glue.c:38-170): S4U2Self
+    /// for the user with the impersonator's TGT, not stored in its cache, and
+    /// composed into a proxy credential whose evidence ticket is the
+    /// S4U2Self ticket (init_sec_context.c:155-160).
+    #[tokio::test]
+    async fn acquire_cred_impersonate_name_composes_a_proxy_cred_from_s4u2self() {
+        let f = Arc::new(
+            fixture(Cfg {
+                front_attrs: SELF_OK,
+                ..Cfg::default()
+            })
+            .await,
+        );
+        let tgt = f.login(&front(), true).await;
+        let ctx = CcContext::default();
+        let mut cache = resolve(&ctx, "MEMORY:gss-s4u-impersonator").expect("cache");
+        cache.initialize(&front(), REALM).expect("initialize");
+        cache.store(&CcCredential::from(&tgt)).expect("store TGT");
+        let imp = GssCred::from_ccache(&ctx, &cache.name()).expect("impersonator cred");
+        let client = KerberosClient::new(REALM, Local(Arc::clone(&f)));
+
+        let mut deleg = client
+            .acquire_cred_impersonate_name(&ctx, &imp, &alice(), REALM)
+            .await
+            .expect("impersonate");
+        assert_eq!(deleg.usage, CredUsage::Initiate);
+        assert_eq!(deleg.principal(), Some(&(alice(), REALM.to_string())));
+        assert_eq!(deleg.impersonator, Some((front(), REALM.to_string())));
+        // GcOptions::NO_STORE: the impersonator's cache only has its TGT.
+        assert_eq!(cache.creds().expect("creds").len(), 1);
+
+        let ev = client
+            .gss_service_cred(&ctx, &mut deleg, front(), REALM)
+            .await
+            .expect("evidence ticket");
+        assert_eq!(ev.client, alice());
+        assert_eq!(ev.server, front());
+        assert!(forwardable(&ev));
+        let part = decrypt_ticket(&f.front_key, &ev.ticket).expect("decrypt");
+        assert_eq!(part.cname, alice());
+
+        // An acceptor-only credential can't impersonate; KDC errors map to
+        // GSS_S_FAILURE.
+        let mut acceptor = imp.clone();
+        acceptor.usage = CredUsage::Accept;
+        let r = client
+            .acquire_cred_impersonate_name(&ctx, &acceptor, &alice(), REALM)
+            .await;
+        assert_eq!(gss_major(r), Some(GssError::NoCred));
+        let nobody = PrincipalName::new_principal("nobody");
+        let r = client
+            .acquire_cred_impersonate_name(&ctx, &imp, &nobody, REALM)
+            .await;
+        assert_eq!(gss_major(r), Some(GssError::Failure));
+    }
+}
