@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::path::Path;
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -986,14 +985,10 @@ fn split_items(items: &[Vec<u8>], psize: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) 
     (items[..cut].to_vec(), items[cut..].to_vec())
 }
 
-/// Open `path` read-only and return its btree pairs.
-pub fn read_all(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    Btree::open(File::open(path)?)?.entries()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn tmp() -> (tempfile::TempDir, std::path::PathBuf) {
         let d = tempfile::tempdir().unwrap();
