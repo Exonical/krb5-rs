@@ -12,8 +12,6 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sha1::{Digest, Sha1};
-
 use crate::types::PrincipalName;
 
 /// A trace callback; it receives each complete line, ending in `\n`.
@@ -106,19 +104,6 @@ pub fn data(d: &[u8]) -> String {
     s
 }
 
-/// `{hexlenstr}`/`{hexdata}`: upper-case hex.
-pub fn hex(d: &[u8]) -> String {
-    d.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02X}");
-        s
-    })
-}
-
-/// `{hashlenstr}`: the first two bytes of the SHA-1 of `d`, in hex.
-pub fn hash(d: &[u8]) -> String {
-    hex(&Sha1::digest(d)[..2])
-}
-
 /// `{princ}`: the unparsed principal.
 pub fn princ(name: &PrincipalName, realm: &str) -> String {
     crate::ccache::unparse_name(name, realm)
@@ -129,27 +114,6 @@ pub fn creds(client: &PrincipalName, crealm: &str, server: &PrincipalName, sreal
     format!("{} -> {}", princ(client, crealm), princ(server, srealm))
 }
 
-/// `{etype}`: the shortest MIT name, else the number.
-pub fn etype(e: i32) -> String {
-    crate::crypto::enctype_short_name(e).map_or_else(|| e.to_string(), str::to_string)
-}
-
-/// `{etypes}`: comma-separated, or `(empty)`.
-pub fn etypes(list: &[i32]) -> String {
-    if list.is_empty() {
-        return "(empty)".into();
-    }
-    list.iter()
-        .map(|&e| etype(e))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// `{keyblock}`: `etype/hash`.
-pub fn keyblock(etype_num: i32, key: &[u8]) -> String {
-    format!("{}/{}", etype(etype_num), hash(key))
-}
-
 /// `{kerr}`: `code/message`, `0/Success` for 0.
 pub fn kerr(code: i64, msg: &str) -> String {
     if code == 0 {
@@ -157,88 +121,6 @@ pub fn kerr(code: i64, msg: &str) -> String {
     } else {
         format!("{code}/{msg}")
     }
-}
-
-/// `{ptype}` (trace.c `principal_type_string`).
-pub fn ptype(t: i32) -> &'static str {
-    match t {
-        0 => "unknown",
-        1 => "principal",
-        2 => "service instance",
-        3 => "service with host as instance",
-        4 => "service with host as components",
-        5 => "unique ID",
-        6 => "X.509",
-        7 => "SMTP email",
-        10 => "Windows 2000 UPN",
-        11 => "well-known",
-        -128 => "Windows 2000 UPN and SID",
-        -129 => "NT 4 style name",
-        -130 => "NT 4 style name and SID",
-        _ => "?",
-    }
-}
-
-/// trace.c `padata_type_string`.
-fn padata_type_name(t: i32) -> Option<&'static str> {
-    Some(match t {
-        1 => "PA-TGS-REQ",
-        2 => "PA-ENC-TIMESTAMP",
-        3 => "PA-PW-SALT",
-        5 => "PA-ENC-UNIX-TIME",
-        6 => "PA-SANDIA-SECUREID",
-        7 => "PA-SESAME",
-        8 => "PA-OSF-DCE",
-        9 => "PA-CYBERSAFE-SECUREID",
-        10 => "PA-AFS3-SALT",
-        11 => "PA-ETYPE-INFO",
-        12 => "PA-SAM-CHALLENGE",
-        13 => "PA-SAM-RESPONSE",
-        14 => "PA-PK-AS-REQ_OLD",
-        15 => "PA-PK-AS-REP_OLD",
-        16 => "PA-PK-AS-REQ",
-        17 => "PA-PK-AS-REP",
-        19 => "PA-ETYPE-INFO2",
-        20 => "PA-SVR-REFERRAL-INFO",
-        21 => "PA-SAM-REDIRECT",
-        22 => "PA-GET-FROM-TYPED-DATA",
-        30 => "PA-SAM-CHALLENGE2",
-        31 => "PA-SAM-RESPONSE2",
-        128 => "PA-PAC-REQUEST",
-        129 => "PA-FOR_USER",
-        130 => "PA-FOR-X509-USER",
-        132 => "PA-AS-CHECKSUM",
-        133 => "PA-FX-COOKIE",
-        136 => "PA-FX-FAST",
-        137 => "PA-FX-ERROR",
-        138 => "PA-ENCRYPTED-CHALLENGE",
-        141 => "PA-OTP-CHALLENGE",
-        142 => "PA-OTP-REQUEST",
-        144 => "PA-OTP-PIN-CHANGE",
-        147 => "PA-PKINIT-KX",
-        149 => "PA-REQ-ENC-PA-REP",
-        150 => "PA_AS_FRESHNESS",
-        151 => "PA-SPAKE",
-        152 => "PA-REDHAT-IDP-OAUTH2",
-        153 => "PA-REDHAT-PASSKEY",
-        _ => return None,
-    })
-}
-
-/// `{patype}`: `NAME (n)`, else `n`.
-pub fn patype(t: i32) -> String {
-    padata_type_name(t).map_or_else(|| t.to_string(), |n| format!("{n} ({t})"))
-}
-
-/// `{patypes}`: comma-separated, or `(empty)`.
-pub fn patypes(list: &[i32]) -> String {
-    if list.is_empty() {
-        return "(empty)".into();
-    }
-    list.iter()
-        .map(|&t| patype(t))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// `{raddr}`: socket type and address (`k5_print_addr_port`).
@@ -278,18 +160,7 @@ mod tests {
     #[test]
     fn formats_match_t_trace_ref() {
         assert_eq!(data(b"example.data"), "example.data");
-        assert_eq!(hex(b"example.data"), "6578616D706C652E64617461");
-        assert_eq!(hash(b"example.data"), "7B9A");
-        assert_eq!(keyblock(511, b"example.data"), "511/7B9A");
         assert_eq!(kerr(0, ""), "0/Success");
-        assert_eq!(etype(17), "aes128-cts");
-        assert_eq!(etypes(&[5, 24, 511]), "5, rc4-hmac-exp, 511");
-        assert_eq!(etypes(&[]), "(empty)");
-        assert_eq!(patypes(&[3, 0]), "PA-PW-SALT (3), 0");
-        assert_eq!(patypes(&[]), "(empty)");
-        assert_eq!(ptype(1), "principal");
-        assert_eq!(ptype(-130), "NT 4 style name and SID");
-        assert_eq!(ptype(99), "?");
         let a = "0.0.0.0:88".parse().expect("addr");
         assert_eq!(raddr(true, &a), "stream 0.0.0.0:88");
         assert_eq!(raddr(false, &a), "dgram 0.0.0.0:88");
