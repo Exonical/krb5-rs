@@ -177,11 +177,6 @@ impl LdapStore {
         })
     }
 
-    /// The realm container's parameters.
-    pub fn realm_params(&self) -> &RealmParams {
-        &self.inner.params
-    }
-
     /// The configuration in effect.
     pub fn config(&self) -> &LdapConfig {
         &self.inner.cfg
