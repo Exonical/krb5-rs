@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use krb5_rs::kdc::kdb::master::read_stash;
-use krb5_rs::kdc::kdb::mit::dump::{write_dump, DumpVersion};
+use krb5_rs::kdc::kdb::mit::dump::{policy_record, principal_record, DumpVersion};
 use krb5_rs::kdc::store::{AdminStore, AuthStateStore, PrincipalStore};
 use krb5_rs::kdc::{AuthStateUpdate, PrincipalAttributes, RealmConfig};
 use krb5_rs::profile::Profile;
@@ -61,8 +61,15 @@ async fn reads_mit_database(kind: &str) {
             .join("mit.dump"),
     )
     .expect("mit.dump");
+    let mut dumped = DumpVersion::R111.header().as_bytes().to_vec();
+    for entry in &entries {
+        dumped.extend(principal_record(entry, DumpVersion::R111));
+    }
+    for policy in &policies {
+        dumped.extend(policy_record(policy, DumpVersion::R111));
+    }
     assert_eq!(
-        String::from_utf8_lossy(&write_dump(DumpVersion::R111, &entries, &policies)),
+        String::from_utf8_lossy(&dumped),
         String::from_utf8_lossy(&expected),
         "dump of the {kind} database differs from kdb5_util dump"
     );

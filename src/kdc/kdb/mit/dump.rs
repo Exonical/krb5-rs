@@ -155,7 +155,12 @@ pub fn policy_record(policy: &MitPolicy, version: DumpVersion) -> Vec<u8> {
 }
 
 /// A dump: header, principals, then policies (`dump.c:1307-1325`).
-pub fn write_dump(version: DumpVersion, entries: &[MitEntry], policies: &[MitPolicy]) -> Vec<u8> {
+#[cfg(test)]
+pub(crate) fn write_dump(
+    version: DumpVersion,
+    entries: &[MitEntry],
+    policies: &[MitPolicy],
+) -> Vec<u8> {
     let mut out = version.header().as_bytes().to_vec();
     for entry in entries {
         out.extend(principal_record(entry, version));
