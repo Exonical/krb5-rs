@@ -1098,17 +1098,6 @@ impl FileStore {
         Ok(self.read_cache().policies.get(name).cloned())
     }
 
-    /// Insert or replace a policy.
-    pub fn put_policy(&self, policy: Policy) -> Result<(), StoreError> {
-        let record = policy_to_record(&policy)?;
-        self.modify_file(|file| {
-            let list = file.policies.get_or_insert_with(Vec::new);
-            list.retain(|p| p.name.as_bytes() != record.name.as_bytes());
-            list.push(record);
-            Ok(())
-        })
-    }
-
     /// Remove a policy; returns whether it existed.
     pub fn delete_policy(&self, name: &str) -> Result<bool, StoreError> {
         self.modify_file(|file| {
