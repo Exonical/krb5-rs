@@ -1381,8 +1381,8 @@ impl Ulog {
         Ok(new_block)
     }
 
-    /// Whether [`Ulog::add_update`] can store `upd`; fails as it would on a
-    /// record too large for the log.
+    /// Whether [`Ulog::add_update_locked`] can store `upd`; fails as it would
+    /// on a record too large for the log.
     pub fn check_fits(&self, upd: &Update) -> Result<(), StoreError> {
         let size = u32::try_from(upd.encode()?.len())
             .map_err(|_| StoreError::backend("ulog update too large"))?;
@@ -1460,13 +1460,6 @@ impl Ulog {
         self.sync()
     }
 
-    /// `ulog_add_update` (`kdb_log.c:361-385`): assign the next serial number
-    /// and the current time to `upd` and append it.
-    pub fn add_update(&self, upd: &mut Update) -> Result<(), StoreError> {
-        let held = self.lock()?;
-        self.add_update_locked(&held, upd)
-    }
-
     /// Hold the log exclusively until the returned guard is dropped.
     pub fn lock(&self) -> Result<UlogLock<'_>, StoreError> {
         Ok(UlogLock {
@@ -1474,7 +1467,9 @@ impl Ulog {
         })
     }
 
-    /// [`Ulog::add_update`] while `held` is already held.
+    /// `ulog_add_update` (`kdb_log.c:361-385`) while `held` is already held:
+    /// assign the next serial number and the current time to `upd` and
+    /// append it.
     pub fn add_update_locked(
         &self,
         _held: &UlogLock<'_>,
@@ -1850,7 +1845,8 @@ mod tests {
         let log = Ulog::map(&path, 3).expect("map");
         for i in 0..5 {
             let mut u = upd(&format!("p{i}@EX.COM"));
-            log.add_update(&mut u).expect("add");
+            log.add_update_locked(&log.lock().expect("lock"), &mut u)
+                .expect("add");
             assert_eq!(u.sno, i + 2);
         }
         let h = log.header().expect("header");
@@ -1890,13 +1886,15 @@ mod tests {
         let path = tmp("resize");
         let log = Ulog::map(&path, 2).expect("map");
         let mut small = upd("small@EX.COM");
-        log.add_update(&mut small).expect("add");
+        log.add_update_locked(&log.lock().expect("lock"), &mut small)
+            .expect("add");
         let mut big = upd("big@EX.COM");
         big.values.push(Value::TlData(vec![Tl {
             kind: 3,
             data: vec![7; 3000],
         }]));
-        log.add_update(&mut big).expect("add big");
+        log.add_update_locked(&log.lock().expect("lock"), &mut big)
+            .expect("add big");
         let h = log.header().expect("header");
         assert_eq!(h.block, 4096);
         let (_, data) = read_entry(&log.shared.file, h.block, 1).expect("entry");
@@ -1922,7 +1920,8 @@ mod tests {
         assert_eq!(log.get_last().expect("last"), last);
         assert_eq!(log.get_sno_status(&last), UpdateStatus::Nil);
         let mut u = upd("x@EX.COM");
-        log.add_update(&mut u).expect("add");
+        log.add_update_locked(&log.lock().expect("lock"), &mut u)
+            .expect("add");
         assert_eq!(u.sno, 42);
         log.init_header().expect("reset");
         let h = log.header().expect("header");
