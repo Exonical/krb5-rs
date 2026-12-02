@@ -2236,7 +2236,9 @@ mod tests {
 
     #[test]
     fn mit_dump_loads_and_dumps_back_byte_for_byte() {
-        use krb5_rs::kdc::kdb::mit::dump::{read_dump, write_dump, DumpVersion, Record};
+        use krb5_rs::kdc::kdb::mit::dump::{
+            policy_record, principal_record, read_dump, DumpVersion, Record,
+        };
         let data = fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/mit-dump/v7.dump"
@@ -2266,7 +2268,14 @@ mod tests {
         let dumped = {
             let store = LmdbStore::open(&config, &master).expect("open loaded database");
             let (entries, policies) = store.dump_entries().expect("dump");
-            write_dump(DumpVersion::R111, &entries, &policies)
+            let mut out = DumpVersion::R111.header().as_bytes().to_vec();
+            for entry in &entries {
+                out.extend(principal_record(entry, DumpVersion::R111));
+            }
+            for policy in &policies {
+                out.extend(policy_record(policy, DumpVersion::R111));
+            }
+            out
         };
         assert_eq!(
             String::from_utf8_lossy(&dumped),
