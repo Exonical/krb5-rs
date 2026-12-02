@@ -184,12 +184,7 @@ pub fn write_stash_list_named(
 }
 
 /// [`read_stash`] with the stored key version (1 for MIT's old raw format,
-/// `kdb_default.c:283-284`).
-pub fn read_stash_kvno(path: &Path, realm: &str) -> Result<(u32, EncryptionKey), StoreError> {
-    read_stash_kvno_named(path, realm, MASTER_NAME)
-}
-
-/// [`read_stash_kvno`] for the master key principal `master_key_name`.
+/// `kdb_default.c:283-284`), for the master key principal `master_key_name`.
 pub fn read_stash_kvno_named(
     path: &Path,
     realm: &str,
