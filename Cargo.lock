@@ -1992,14 +1992,6 @@ dependencies = [
  "rasn",
  "tokio",
  "turso",
- "turso_core",
- "turso_ext",
- "turso_macros",
- "turso_parser",
- "turso_sdk_kit",
- "turso_sdk_kit_macros",
- "turso_sync_engine",
- "turso_sync_sdk_kit",
 ]
 
 [[package]]
