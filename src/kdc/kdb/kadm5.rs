@@ -1009,13 +1009,6 @@ impl PrincipalEnt {
             .as_deref()
             .and_then(|p| std::str::from_utf8(p).ok())
     }
-
-    /// The policy as a string.
-    pub fn policy_str(&self) -> Option<&str> {
-        self.policy
-            .as_deref()
-            .and_then(|p| std::str::from_utf8(p).ok())
-    }
 }
 
 /// A `kadm5_policy_ent_rec` as the client sends it.
