@@ -7,7 +7,7 @@ use rasn::types::ObjectIdentifier;
 use rasn_pkix::{AlgorithmIdentifier, Certificate, CertificateList, SubjectPublicKeyInfo, Time};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
-use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Sign, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 

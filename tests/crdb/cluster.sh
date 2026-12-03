@@ -22,7 +22,7 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1
 
 CLI="${CONTAINER_CLI:-podman}"
-IMAGE="docker.io/cockroachdb/cockroach:v26.3.2@sha256:84f0c929fdd4284b40a0c4afb1f284573fb281abc0323f8329e4e5f1650a3e00"
+IMAGE="docker.io/cockroachdb/cockroach:v26.4.1@sha256:13331054ac7b815bcf7d4396e3416d3ef53522be308b5c4a8155079f35fe58a1"
 NET=krb5rs-crdb
 CERTS_VOL=krb5rs-crdb-certs
 CAKEY_VOL=krb5rs-crdb-cakey

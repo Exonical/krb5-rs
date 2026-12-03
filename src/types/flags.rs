@@ -105,7 +105,7 @@ impl<T: Flags> Decode for KerberosFlags<T> {
     fn decode_with_tag_and_constraints<D: Decoder>(
         decoder: &mut D,
         tag: Tag,
-        constraints: Constraints,
+        constraints: &Constraints,
     ) -> Result<Self, D::Error> {
         let bits: BitString =
             BitString::decode_with_tag_and_constraints(decoder, tag, constraints)?;
@@ -128,7 +128,7 @@ impl<T: Flags> Encode for KerberosFlags<T> {
         &self,
         encoder: &mut E,
         tag: Tag,
-        constraints: Constraints,
+        constraints: &Constraints,
         identifier: Identifier,
     ) -> Result<(), E::Error> {
         let bytes = self.flags.to_bytes();

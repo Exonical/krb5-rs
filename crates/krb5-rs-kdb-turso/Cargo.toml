@@ -11,9 +11,9 @@ publish = false
 
 [dependencies]
 krb5-rs = { path = "../..", features = ["kdc", "tokio"] }
-rasn = "0.28"
+rasn = "0.30"
 tokio = { version = "1.53.2", features = ["sync", "time", "rt", "macros"] }
-turso = { version = "=0.8.1", default-features = false, features = ["pure-rust-crypto"] }
+turso = { version = "=0.8.4", default-features = false, features = ["pure-rust-crypto"] }
 
 [dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support", "async_tokio"] }

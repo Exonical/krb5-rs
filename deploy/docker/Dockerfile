@@ -15,8 +15,8 @@
 ARG FEATURES=""
 ARG DESCRIPTION="Pure Rust Kerberos V5 KDC and database administration tool"
 
-# rust:1.99.0-bookworm (index digest)
-FROM docker.io/library/rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS build
+# rust:1.100.1-trixie (index digest)
+FROM docker.io/library/rust:1.100.1-trixie@sha256:6dcfb310c01d394058c01a3ab1ce8aea6a6c2b837ec4a8d0ce388251d7abcfc5 AS build
 
 ARG FEATURES
 RUN if [ -n "$FEATURES" ]; then \
@@ -34,7 +34,7 @@ COPY vendor ./vendor
 
 # The default build includes the klmdb module (LMDB C library).
 # FEATURES=cockroach additionally enables rustls/aws-lc-rs and Turso's
-# simsimd. Binaries link glibc (bookworm, as in the runtime image)
+# simsimd. Binaries link glibc (trixie, as in the runtime image)
 # dynamically.
 ENV RUSTFLAGS="-C strip=symbols"
 RUN cargo build --locked --release -p krb5-rs-kdc ${FEATURES:+--features "$FEATURES"} \
@@ -43,9 +43,9 @@ RUN cargo build --locked --release -p krb5-rs-kdc ${FEATURES:+--features "$FEATU
       target/release/krb5-rs-kprop target/release/krb5-rs-kpropd \
       target/release/krb5-rs-kproplog target/release/krb5-rs-kadmind /out/
 
-# gcr.io/distroless/cc-debian12:nonroot (index digest): glibc, libgcc_s and
+# gcr.io/distroless/cc-debian13:nonroot (index digest): glibc, libgcc_s and
 # libstdc++ for dynamically linked binaries.
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 ARG DESCRIPTION
 
 ARG VERSION=0.1.0

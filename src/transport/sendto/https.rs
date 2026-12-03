@@ -345,7 +345,7 @@ struct CertNames {
 fn cert_names(der: &[u8]) -> Option<CertNames> {
     use x509_cert::der::{Any, Decode, Tag, TagNumber, Tagged};
     let cert = x509_cert::Certificate::from_der(der).ok()?;
-    let tbs = &cert.tbs_certificate;
+    let tbs = cert.tbs_certificate();
     let mut names = CertNames {
         dns: Vec::new(),
         ips: Vec::new(),
@@ -355,8 +355,8 @@ fn cert_names(der: &[u8]) -> Option<CertNames> {
     };
     let san_oid = const_oid::db::rfc5280::ID_CE_SUBJECT_ALT_NAME;
     if let Some(ext) = tbs
-        .extensions
-        .iter()
+        .extensions()
+        .into_iter()
         .flatten()
         .find(|e| e.extn_id == san_oid)
     {
@@ -366,15 +366,15 @@ fn cert_names(der: &[u8]) -> Option<CertNames> {
                 match gn.tag() {
                     Tag::ContextSpecific {
                         constructed: false,
-                        number,
-                    } if number == TagNumber::N2 => {
+                        number: TagNumber(2),
+                    } => {
                         names.has_dns_san = true;
                         names.dns.push(gn.value().to_vec());
                     }
                     Tag::ContextSpecific {
                         constructed: false,
-                        number,
-                    } if number == TagNumber::N7 => {
+                        number: TagNumber(7),
+                    } => {
                         names.has_ip_san = true;
                         names.ips.push(gn.value().to_vec());
                     }
@@ -385,10 +385,8 @@ fn cert_names(der: &[u8]) -> Option<CertNames> {
     }
     let cn_oid = const_oid::db::rfc4519::CN;
     names.cn = tbs
-        .subject
-        .0
+        .subject()
         .iter()
-        .flat_map(|rdn| rdn.0.iter())
         .find(|a| a.oid == cn_oid)
         .filter(|a| a.value.tag().is_universal())
         .map(|a| a.value.value().to_vec());

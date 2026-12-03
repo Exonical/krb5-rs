@@ -69,12 +69,12 @@ krb5-rs-kdb-lmdb = { path = "../krb5-rs-kdb-lmdb", optional = true }
 krb5-rs-kdb-db2 = { path = "../krb5-rs-kdb-db2", optional = true }
 krb5-rs-kdb-ldap = { path = "../krb5-rs-kdb-ldap", optional = true }
 libc = "0.2"
-libloading = "0.8"
+libloading = "0.9"
 krb5-rs-kdb-turso = { path = "../krb5-rs-kdb-turso", optional = true }
 krb5-rs-kdb-cockroach = { path = "../krb5-rs-kdb-cockroach", optional = true }
 clap = { version = "4", features = ["derive", "env"] }
 krb5-rs = { path = "../..", features = ["kdc", "tokio", "pkinit", "dns"] }
-rasn = "0.28"
+rasn = "0.30"
 krb5-rs-clients = { path = "../krb5-rs-clients" }
 dns-lookup = "4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -82,7 +82,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "signal", "net", "time", "sync", "fs", "process"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
-prometheus-client = "=0.25.1"
+prometheus-client = "=0.26.0"
 regex = "1"
 sha2 = "0.11"
 chrono = { version = "0.4.38", default-features = false, features = ["clock"] }

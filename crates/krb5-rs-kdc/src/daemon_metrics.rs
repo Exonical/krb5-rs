@@ -90,7 +90,7 @@ impl Metrics {
             store_time.clone(),
         );
         registry.register(
-            "krb5_local_db_errors_total",
+            "krb5_local_db_errors",
             "Local replica database errors.",
             local_db_errors.clone(),
         );
@@ -105,27 +105,27 @@ impl Metrics {
             replication_applied_ts.clone(),
         );
         registry.register(
-            "krb5_replication_applied_total",
+            "krb5_replication_applied",
             "Replicated changes applied.",
             replication_applied.clone(),
         );
         registry.register(
-            "krb5_replication_skipped_stale_total",
+            "krb5_replication_skipped_stale",
             "Replicated changes skipped as stale.",
             replication_skipped_stale.clone(),
         );
         registry.register(
-            "krb5_replication_retries_total",
+            "krb5_replication_retries",
             "Replication retry/backoff cycles.",
             replication_retries.clone(),
         );
         registry.register(
-            "krb5_replication_failures_total",
+            "krb5_replication_failures",
             "Replication failures since daemon start.",
             replication_failures.clone(),
         );
         registry.register(
-            "krb5_replication_rebuilds_total",
+            "krb5_replication_rebuilds",
             "Snapshots installed (the initial bootstrap and rebuilds).",
             replication_rebuilds.clone(),
         );
@@ -135,12 +135,12 @@ impl Metrics {
             replication_snapshot_duration.clone(),
         );
         registry.register(
-            "krb5_lockout_reports_total",
+            "krb5_lockout_reports",
             "Lockout reports written to the authority.",
             lockout_reports.clone(),
         );
         registry.register(
-            "krb5_lockout_drops_total",
+            "krb5_lockout_drops",
             "Lockout reports dropped because the bounded queue was full.",
             lockout_drops.clone(),
         );
