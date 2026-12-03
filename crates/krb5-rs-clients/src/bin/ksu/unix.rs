@@ -789,7 +789,7 @@ impl Ksu {
             |p: &krb5_rs::sam2::Sam2Prompt| {
                 println!("{}", p.name);
                 println!("{}", p.banner);
-                krb5_rs_clients::prompt_password(&p.prompt).ok()
+                read_password(&p.prompt).ok().map(|s| (*s).clone())
             },
         )));
         let mut kopt = KdcOptions::empty();
