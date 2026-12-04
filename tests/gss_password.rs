@@ -13,6 +13,7 @@ use krb5_rs::transport::KdcTransport;
 use krb5_rs::types::PrincipalName;
 use krb5_rs::Krb5Error;
 use rasn::types::GeneralString;
+use tempfile::TempDir;
 
 const REALM: &str = "PW.REALM";
 
@@ -59,29 +60,11 @@ fn client() -> (KerberosClient<Local>, Arc<AtomicUsize>) {
     )
 }
 
-struct TempDir(std::path::PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "gss-pw-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        TempDir(p)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn temp_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("gss-pw-")
+        .tempdir()
+        .expect("temp dir")
 }
 
 fn ctx(default: String) -> CcContext {
@@ -98,7 +81,7 @@ fn holder(cache: &AnyCcache) -> String {
 
 #[tokio::test]
 async fn empty_default_cache_receives_the_tgt_and_is_reused() {
-    let dir = TempDir::new();
+    let dir = temp_dir();
     let cc = ctx(format!("FILE:{}", dir.path().join("cc").display()));
     let (client, sends) = client();
     let (cache, tgt) = client
@@ -123,7 +106,7 @@ async fn empty_default_cache_receives_the_tgt_and_is_reused() {
 
 #[tokio::test]
 async fn occupied_default_file_cache_is_ccache_nomatch() {
-    let dir = TempDir::new();
+    let dir = temp_dir();
     let cc = ctx(format!("FILE:{}", dir.path().join("cc").display()));
     let (client, _) = client();
     client
@@ -145,7 +128,7 @@ async fn occupied_default_file_cache_is_ccache_nomatch() {
 
 #[tokio::test]
 async fn occupied_dir_collection_gets_a_new_cache() {
-    let dir = TempDir::new();
+    let dir = temp_dir();
     let cc = ctx(format!("DIR:{}", dir.path().display()));
     let (client, _) = client();
     let (first, _) = client
@@ -163,7 +146,7 @@ async fn occupied_dir_collection_gets_a_new_cache() {
 
 #[tokio::test]
 async fn wrong_password_stores_nothing() {
-    let dir = TempDir::new();
+    let dir = temp_dir();
     let path = dir.path().join("cc");
     let cc = ctx(format!("FILE:{}", path.display()));
     let (client, _) = client();
