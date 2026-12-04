@@ -19,7 +19,12 @@ const UNKEYED: [i32; 5] = [1, 2, 7, 9, 14];
 /// `SAMDATA`: the field (at most `max` bytes) or the default.
 fn samdata(field: &Option<OctetString>, default: &str, max: usize) -> String {
     match field.as_deref().filter(|f| !f.is_empty()) {
-        Some(f) => String::from_utf8_lossy(&f[..f.len().min(max)]).into_owned(),
+        // The challenge is unauthenticated when shown, so control characters
+        // (terminal escapes) from the KDC reply are replaced.
+        Some(f) => String::from_utf8_lossy(&f[..f.len().min(max)])
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect(),
         None => default.chars().take(max).collect(),
     }
 }
@@ -159,5 +164,16 @@ impl AsExchange {
             padata_type: PA_SAM_RESPONSE_2,
             padata_value: rasn::der::encode(&sr2)?.into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samdata_replaces_control_characters() {
+        let f = Some(OctetString::from_static(b"\x1b]52;c;aGk=\x07Token\n"));
+        assert_eq!(samdata(&f, "", 99), "?]52;c;aGk=?Token?");
     }
 }

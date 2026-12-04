@@ -784,6 +784,14 @@ impl Ksu {
         }
         let (p, r) = (&self.profile, &client.1);
         let mut c = AsExchangeConfig::new(client.0.clone(), r.clone());
+        // krb5_prompter_posix answers SAM-2 challenges in MIT's gic.
+        c.sam2 = Some(krb5_rs::sam2::Sam2Responder(std::sync::Arc::new(
+            |p: &krb5_rs::sam2::Sam2Prompt| {
+                println!("{}", p.name);
+                println!("{}", p.banner);
+                read_password(&p.prompt).ok().map(|s| (*s).clone())
+            },
+        )));
         let mut kopt = KdcOptions::empty();
         if o.forwardable
             .unwrap_or_else(|| libdefault_boolean(p, r, "forwardable").unwrap_or(false))
