@@ -396,22 +396,34 @@ pub fn sname_to_principal(
     host: Option<&str>,
     sname: &str,
 ) -> (krb5_rs::types::PrincipalName, String) {
-    use krb5_rs::client::{canonicalize_hostname, CanonHost, HostCanonicalization};
+    let canon = krb5_rs::client::HostCanonicalization::from_profile(profile);
+    sname_to_principal_with(rt, profile, &canon, host, sname)
+}
+
+/// [`sname_to_principal`] with an already-loaded host canonicalization policy.
+pub fn sname_to_principal_with(
+    rt: &tokio::runtime::Runtime,
+    profile: &Profile,
+    canon: &krb5_rs::client::HostCanonicalization,
+    host: Option<&str>,
+    sname: &str,
+) -> (krb5_rs::types::PrincipalName, String) {
+    use krb5_rs::client::{canonicalize_hostname, split_trailer, CanonHost};
     let host = match host {
         Some(h) => h.to_string(),
         None => krb5_rs::kdc::kdb::kprop::local_hostname()
             .unwrap_or_else(|e| fail(e, "while generating service name", 1)),
     };
-    let canon = HostCanonicalization::from_profile(profile);
     if canon.dns_canonicalize_hostname == CanonHost::Fallback {
-        let h = host.to_ascii_lowercase();
+        let (hostonly, trailer) = split_trailer(&host);
+        let h = format!("{}{trailer}", hostonly.to_ascii_lowercase());
         return (
             krb5_rs::types::PrincipalName::new_srv_hst(sname, &h),
             String::new(),
         );
     }
     let use_dns = canon.dns_canonicalize_hostname == CanonHost::True;
-    let h = rt.block_on(canonicalize_hostname(&canon, &host, use_dns));
+    let h = rt.block_on(canonicalize_hostname(canon, &host, use_dns));
     let realm = krb5_rs::locate::host_realm(profile, &h)
         .into_iter()
         .next()
@@ -496,5 +508,30 @@ mod tests {
         assert_eq!(etype_string(18), "aes256-cts-hmac-sha1-96");
         assert_eq!(etype_string(23), "DEPRECATED:arcfour-hmac");
         assert_eq!(etype_string(999), "etype 999");
+    }
+
+    #[test]
+    fn sname_to_principal_fallback_lowercases_host() {
+        let rt = runtime();
+        let profile = Profile::parse("").unwrap();
+        let canon = krb5_rs::client::HostCanonicalization::default();
+        let (p, realm) =
+            sname_to_principal_with(&rt, &profile, &canon, Some("FOO.Example.COM"), "host");
+        assert_eq!(
+            p,
+            krb5_rs::types::PrincipalName::new_srv_hst("host", "foo.example.com")
+        );
+        assert_eq!(realm, "");
+        let (p, _) = sname_to_principal_with(
+            &rt,
+            &profile,
+            &canon,
+            Some("FOO.Example.COM:Reporting"),
+            "host",
+        );
+        assert_eq!(
+            p,
+            krb5_rs::types::PrincipalName::new_srv_hst("host", "foo.example.com:Reporting")
+        );
     }
 }
