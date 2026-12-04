@@ -51,10 +51,8 @@ impl AuthContext {
         };
         let der = rasn::der::encode(&encpart)?;
         let enc_data = if let Some(key) = &key {
-            let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
-            let cipher = profile
-                .encrypt(key.key_bytes(), key_usage::KRB_CRED_ENCPART, &der)
-                .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+            let profile = find_etype(key.keytype)?;
+            let cipher = profile.encrypt(key.key_bytes(), key_usage::KRB_CRED_ENCPART, &der)?;
             EncryptedData {
                 etype: key.keytype,
                 kvno: None,
@@ -75,11 +73,8 @@ impl AuthContext {
         };
         let out = rasn::der::encode(&cred_msg)?;
         if let Some(key) = &key {
-            let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
-            let tag_len = profile
-                .checksum(key.key_bytes(), 0, &[])
-                .map_err(|e| Krb5Error::Crypto(e.to_string()))?
-                .len();
+            let profile = find_etype(key.keytype)?;
+            let tag_len = profile.checksum(key.key_bytes(), 0, &[])?.len();
             let tag = enc_data.cipher[enc_data.cipher.len() - tag_len..].to_vec();
             self.check_replay(None, tag)?;
         }
@@ -164,8 +159,7 @@ impl AuthContext {
         }
 
         if self.recv_subkey.is_some() || self.key.is_some() {
-            let profile = find_etype(cred_msg.enc_part.etype)
-                .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+            let profile = find_etype(cred_msg.enc_part.etype)?;
             let tag_len = profile
                 .checksum(
                     self.recv_subkey
@@ -175,8 +169,7 @@ impl AuthContext {
                         .key_bytes(),
                     0,
                     &[],
-                )
-                .map_err(|e| Krb5Error::Crypto(e.to_string()))?
+                )?
                 .len();
             let tag = cipher[cipher.len() - tag_len..].to_vec();
             self.check_replay(encpart.timestamp, tag)?;

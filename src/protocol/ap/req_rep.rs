@@ -26,8 +26,7 @@ impl AuthContext {
 
         self.key = Some(cred.session_key.clone());
         let session = cred.session_key.clone();
-        let session_profile =
-            find_etype(session.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let session_profile = find_etype(session.keytype)?;
 
         if self
             .flags
@@ -50,11 +49,11 @@ impl AuthContext {
             } else {
                 Some(Checksum {
                     cksumtype: session_profile.checksum_type(),
-                    checksum: OctetString::from(
-                        session_profile
-                            .checksum(session.key_bytes(), key_usage::AP_REQ_AUTH_CKSUM, data)
-                            .map_err(|e| Krb5Error::Crypto(e.to_string()))?,
-                    ),
+                    checksum: OctetString::from(session_profile.checksum(
+                        session.key_bytes(),
+                        key_usage::AP_REQ_AUTH_CKSUM,
+                        data,
+                    )?),
                 })
             }
         } else {
@@ -102,9 +101,8 @@ impl AuthContext {
             },
         };
         let auth_der = rasn::der::encode(&auth)?;
-        let cipher = session_profile
-            .encrypt(session.key_bytes(), key_usage::AP_REQ_AUTH, &auth_der)
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let cipher =
+            session_profile.encrypt(session.key_bytes(), key_usage::AP_REQ_AUTH, &auth_der)?;
 
         let mut ap_options = ApOptions::empty();
         if opts.mutual_required {
@@ -171,8 +169,7 @@ impl AuthContext {
         }
 
         let session = enc_part.key.clone();
-        let session_profile =
-            find_etype(session.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let session_profile = find_etype(session.keytype)?;
 
         let plain = session_profile
             .decrypt(
@@ -213,10 +210,7 @@ impl AuthContext {
         if self.flags.contains(AuthContextFlags::DO_TIME) {
             // rc_base.c:147-163: tag = trailing checksum-length bytes of the
             // authenticator ciphertext.
-            let tag_len = session_profile
-                .checksum(session.key_bytes(), 0, &[])
-                .map_err(|e| Krb5Error::Crypto(e.to_string()))?
-                .len();
+            let tag_len = session_profile.checksum(session.key_bytes(), 0, &[])?.len();
             let cipher = &req.authenticator.cipher;
             if cipher.len() < tag_len {
                 return Err(ApError::BadIntegrity.into());
@@ -328,10 +322,8 @@ impl AuthContext {
             },
         };
         let der = rasn::der::encode(&enc)?;
-        let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
-        let cipher = profile
-            .encrypt(key.key_bytes(), key_usage::AP_REP_ENCPART, &der)
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(key.keytype)?;
+        let cipher = profile.encrypt(key.key_bytes(), key_usage::AP_REP_ENCPART, &der)?;
         let rep = ApRep {
             pvno: 5,
             msg_type: 15,
@@ -355,8 +347,7 @@ impl AuthContext {
             .key
             .clone()
             .ok_or(Krb5Error::ReplyValidation("no key"))?;
-        let profile =
-            find_etype(rep.enc_part.etype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(rep.enc_part.etype)?;
         let plain = profile
             .decrypt(
                 key.key_bytes(),

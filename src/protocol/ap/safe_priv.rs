@@ -26,7 +26,7 @@ impl AuthContext {
             .clone()
             .or_else(|| self.key.clone())
             .ok_or(Krb5Error::ReplyValidation("no key"))?;
-        let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(key.keytype)?;
         let body = KrbSafeBody {
             user_data: OctetString::from(user_data.to_vec()),
             timestamp: ts,
@@ -47,9 +47,7 @@ impl AuthContext {
             cksum: zero.clone(),
         };
         let zerosafe_der = rasn::der::encode(&safe)?;
-        let sum = profile
-            .checksum(key.key_bytes(), key_usage::KRB_SAFE_CKSUM, &zerosafe_der)
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let sum = profile.checksum(key.key_bytes(), key_usage::KRB_SAFE_CKSUM, &zerosafe_der)?;
         safe.cksum = Checksum {
             cksumtype: profile.checksum_type(),
             checksum: OctetString::from(sum),
@@ -161,7 +159,7 @@ impl AuthContext {
             .clone()
             .or_else(|| self.key.clone())
             .ok_or(Krb5Error::ReplyValidation("no key"))?;
-        let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(key.keytype)?;
         let encpart = EncKrbPrivPart {
             user_data: OctetString::from(user_data.to_vec()),
             timestamp: ts,
@@ -179,8 +177,7 @@ impl AuthContext {
                 state,
             ),
             None => profile.encrypt(key.key_bytes(), key_usage::KRB_PRIV_ENCPART, &der),
-        }
-        .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        }?;
         let privmsg = KrbPriv {
             pvno: 5,
             msg_type: 21,
@@ -192,10 +189,7 @@ impl AuthContext {
         };
         let out = rasn::der::encode(&privmsg)?;
         // Tag = trailing checksum-length bytes of ciphertext (rc_base.c:147).
-        let tag_len = profile
-            .checksum(key.key_bytes(), 0, &[])
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?
-            .len();
+        let tag_len = profile.checksum(key.key_bytes(), 0, &[])?.len();
         let tag = privmsg.enc_part.cipher[privmsg.enc_part.cipher.len() - tag_len..].to_vec();
         self.check_replay(None, tag)?;
         if self
@@ -222,8 +216,7 @@ impl AuthContext {
             .clone()
             .or_else(|| self.key.clone())
             .ok_or(Krb5Error::ReplyValidation("no key"))?;
-        let profile =
-            find_etype(privmsg.enc_part.etype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(privmsg.enc_part.etype)?;
         let cipher = &privmsg.enc_part.cipher;
         let plain = match self.cstate.as_mut() {
             Some(state) => profile.decrypt_with_state(
@@ -238,10 +231,7 @@ impl AuthContext {
         let encpart: EncKrbPrivPart =
             rasn::der::decode(&plain).map_err(|_| Krb5Error::Ap(ApError::BadIntegrity))?;
         self.check_addrs(Some(&encpart.s_address), encpart.r_address.as_ref())?;
-        let tag_len = profile
-            .checksum(key.key_bytes(), 0, &[])
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?
-            .len();
+        let tag_len = profile.checksum(key.key_bytes(), 0, &[])?.len();
         let tag = privmsg.enc_part.cipher[privmsg.enc_part.cipher.len() - tag_len..].to_vec();
         self.check_replay(encpart.timestamp, tag)?;
         if self.flags.contains(AuthContextFlags::DO_SEQUENCE) {

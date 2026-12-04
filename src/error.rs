@@ -127,3 +127,30 @@ impl Krb5Error {
         Self::KdcError(Box::new(msg))
     }
 }
+
+impl From<crate::crypto::CryptoError> for Krb5Error {
+    fn from(e: crate::crypto::CryptoError) -> Self {
+        match e {
+            crate::crypto::CryptoError::UnsupportedEtype(etype) => Self::UnsupportedEtype(etype),
+            e => Self::Crypto(e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::CryptoError;
+
+    #[test]
+    fn crypto_error_conversion() {
+        assert!(matches!(
+            Krb5Error::from(CryptoError::UnsupportedEtype(23)),
+            Krb5Error::UnsupportedEtype(23)
+        ));
+        assert!(matches!(
+            Krb5Error::from(CryptoError::IntegrityFailure),
+            Krb5Error::Crypto(m) if m == "integrity check failed"
+        ));
+    }
+}

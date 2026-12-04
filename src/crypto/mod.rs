@@ -101,9 +101,9 @@ pub enum CryptoError {
     #[error("checksum mismatch")]
     ChecksumMismatch,
 
-    /// Requested encryption type is not supported/registered.
-    #[error("unsupported encryption type")]
-    UnsupportedEtype,
+    /// Requested encryption (or checksum) type number is not supported/registered.
+    #[error("unsupported encryption type {0}")]
+    UnsupportedEtype(i32),
 }
 
 /// Purpose of a derived sub-key — the fifth byte of the derivation constant
@@ -238,7 +238,7 @@ pub trait EtypeProfile: Send + Sync {
         _plaintext: &[u8],
         _state: &mut [u8; 16],
     ) -> Result<Vec<u8>, CryptoError> {
-        Err(CryptoError::UnsupportedEtype)
+        Err(CryptoError::UnsupportedEtype(self.etype()))
     }
 
     /// `krb5_c_encrypt_iov` with a HEADER, the `iov` regions in order and a
@@ -250,7 +250,7 @@ pub trait EtypeProfile: Send + Sync {
         _key_usage: i32,
         _iov: &mut [CryptoIov<'_>],
     ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
-        Err(CryptoError::UnsupportedEtype)
+        Err(CryptoError::UnsupportedEtype(self.etype()))
     }
 
     /// `krb5_c_decrypt_iov`, the inverse of [`Self::encrypt_iov`].
@@ -262,7 +262,7 @@ pub trait EtypeProfile: Send + Sync {
         _iov: &mut [CryptoIov<'_>],
         _trailer: &[u8],
     ) -> Result<(), CryptoError> {
-        Err(CryptoError::UnsupportedEtype)
+        Err(CryptoError::UnsupportedEtype(self.etype()))
     }
 
     /// [`Self::decrypt`] chaining the cipher state `state`.
@@ -273,7 +273,7 @@ pub trait EtypeProfile: Send + Sync {
         _ciphertext: &[u8],
         _state: &mut [u8; 16],
     ) -> Result<Vec<u8>, CryptoError> {
-        Err(CryptoError::UnsupportedEtype)
+        Err(CryptoError::UnsupportedEtype(self.etype()))
     }
 }
 
@@ -324,7 +324,7 @@ pub fn find_etype(etype: i32) -> Result<&'static dyn EtypeProfile, CryptoError> 
     ETYPE_REGISTRY
         .get(&etype)
         .copied()
-        .ok_or(CryptoError::UnsupportedEtype)
+        .ok_or(CryptoError::UnsupportedEtype(etype))
 }
 
 /// Look up the profile whose mandatory checksum type matches `cksumtype`.
@@ -336,7 +336,7 @@ pub fn find_cksumtype(cksumtype: i32) -> Result<&'static dyn EtypeProfile, Crypt
         16 => 18,
         19 => 19,
         20 => 20,
-        _ => return Err(CryptoError::UnsupportedEtype),
+        _ => return Err(CryptoError::UnsupportedEtype(cksumtype)),
     };
     find_etype(etype)
 }
