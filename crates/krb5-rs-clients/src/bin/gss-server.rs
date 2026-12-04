@@ -243,7 +243,8 @@ impl Server {
                     );
                     print_token(&mut self.log, &t);
                 }
-                if send_token(s, TOKEN_CONTEXT, &t).is_err() {
+                if let Err(e) = send_token(s, TOKEN_CONTEXT, &t) {
+                    let _ = writeln!(self.log, "{e}");
                     let _ = writeln!(self.log, "failure sending token");
                     return Err(());
                 }
@@ -373,10 +374,13 @@ impl Server {
                     let mic = c
                         .get_mic(&msg)
                         .map_err(|e| self.status("signing message", &e))?;
-                    send_token(s, TOKEN_MIC, &mic).map_err(|_| ())?;
+                    send_token(s, TOKEN_MIC, &mic)
                 }
-                _ => send_token(s, TOKEN_NOOP, &[]).map_err(|_| ())?,
+                _ => send_token(s, TOKEN_NOOP, &[]),
             }
+            .map_err(|e| {
+                let _ = writeln!(self.log, "{e}");
+            })?;
         }
         Ok(())
     }
