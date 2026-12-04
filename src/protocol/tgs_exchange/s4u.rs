@@ -14,10 +14,6 @@ use crate::types::{
     PA_PAC_OPTIONS_RBCD, S4U_OPTS_USE_REPLY_KEY_USAGE,
 };
 
-/// `KRB5_PADATA_FOR_USER`.
-const PA_FOR_USER: i32 = 129;
-/// `KRB5_PADATA_S4U_X509_USER`.
-const PA_S4U_X509_USER: i32 = 130;
 /// `KRB5_KEYUSAGE_APP_DATA_CKSUM`.
 const KEYUSAGE_APP_DATA_CKSUM: i32 = 17;
 /// `KRB5_KEYUSAGE_PA_S4U_X509_USER_REQUEST`.
@@ -199,7 +195,7 @@ fn check_rbcd_support(enc_part: &EncKdcRepPart) -> Result<(), Krb5Error> {
         .encrypted_pa_data
         .iter()
         .flatten()
-        .find(|p| p.padata_type == PA_PAC_OPTIONS)
+        .find(|p| p.padata_type == PaDataType::PacOptions as i32)
         .ok_or(NO_RBCD)?;
     let options: PaPacOptions = rasn::der::decode(pa.padata_value.as_ref())?;
     if bits_value(&options.flags) & PA_PAC_OPTIONS_RBCD == 0 {
@@ -252,7 +248,7 @@ fn verify_s4u2self_reply(
     let find = |list: Option<&[PaData]>| {
         list.into_iter()
             .flatten()
-            .find(|p| p.padata_type == PA_S4U_X509_USER)
+            .find(|p| p.padata_type == PaDataType::S4uX509User as i32)
             .cloned()
     };
     let Some(rep_pa) = find(padata) else {
@@ -487,7 +483,7 @@ impl TgsExchange {
                     flags: bits(PA_PAC_OPTIONS_RBCD),
                 })?;
                 Ok(vec![PaData {
-                    padata_type: PA_PAC_OPTIONS,
+                    padata_type: PaDataType::PacOptions as i32,
                     padata_value: der.into(),
                 }])
             }
@@ -523,7 +519,7 @@ impl TgsExchange {
                     },
                 };
                 let x509 = PaData {
-                    padata_type: PA_S4U_X509_USER,
+                    padata_type: PaDataType::S4uX509User as i32,
                     padata_value: rasn::der::encode(&x509)?.into(),
                 };
                 if user.name_string.is_empty() {
@@ -558,7 +554,7 @@ impl TgsExchange {
                 Ok(vec![
                     x509,
                     PaData {
-                        padata_type: PA_FOR_USER,
+                        padata_type: PaDataType::ForUser as i32,
                         padata_value: rasn::der::encode(&for_user)?.into(),
                     },
                 ])

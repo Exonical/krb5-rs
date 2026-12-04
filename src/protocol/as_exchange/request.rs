@@ -2,8 +2,6 @@
 
 use super::*;
 
-/// `KRB5_PADATA_S4U_X509_USER`.
-const PA_S4U_X509_USER: i32 = 130;
 use crate::types::is_anonymous_name;
 
 /// `KRB5_NT_WELLKNOWN`.
@@ -138,7 +136,7 @@ impl AsExchange {
 
         if let Some(cert) = &self.config.subject_cert {
             padata.push(PaData {
-                padata_type: PA_S4U_X509_USER,
+                padata_type: PaDataType::S4uX509User as i32,
                 padata_value: cert.clone().into(),
             });
         }

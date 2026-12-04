@@ -9,7 +9,8 @@ use std::time::Duration;
 use crate::crypto::{find_etype, key_usage};
 use crate::types::{
     ApOptions, ApReq, Authenticator, Checksum, EncKdcRepPart, EncryptedData, EncryptionKey,
-    KdcOptions, KdcReq, KdcReqBody, KerberosFlags, PaData, PrincipalName, TgsRep, TicketFlags,
+    KdcOptions, KdcReq, KdcReqBody, KerberosFlags, PaData, PaDataType, PrincipalName, TgsRep,
+    TicketFlags,
 };
 use crate::Krb5Error;
 use chrono::{Timelike, Utc};
@@ -33,12 +34,6 @@ const MAX_REFERRAL_HOPS: u32 = 10;
 /// KDC error codes used in match patterns.
 const KDC_ERR_S_PRINCIPAL_UNKNOWN: i32 = ErrorCode::SPrincipalUnknown as i32;
 const KRB_ERR_RESPONSE_TOO_BIG: i32 = ErrorCode::ResponseTooBig as i32;
-
-/// PA-DATA type for PA-TGS-REQ (RFC 4120 §7.5.1).
-const PA_TGS_REQ: i32 = 1;
-
-/// PA-PAC-OPTIONS padata type (MS-KILE §2.2.10).
-const PA_PAC_OPTIONS: i32 = 167;
 
 /// PA-PAC-OPTIONS flags: Branch Aware (bit 1 = 0x40000000 per MS-KILE §2.2.10).
 /// This matches what sspi-rs and Windows clients send for AD interop.

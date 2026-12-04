@@ -220,7 +220,7 @@ impl TgsExchange {
         let ap_req_der = rasn::der::encode(&ap_req)?;
 
         Ok(PaData {
-            padata_type: PA_TGS_REQ,
+            padata_type: PaDataType::TgsReq as i32,
             padata_value: ap_req_der.into(),
         })
     }
@@ -237,7 +237,7 @@ pub(super) fn build_pa_pac_options() -> Result<PaData, Krb5Error> {
     let der = rasn::der::encode(&pac_options)?;
 
     Ok(PaData {
-        padata_type: PA_PAC_OPTIONS,
+        padata_type: PaDataType::PacOptions as i32,
         padata_value: der.into(),
     })
 }

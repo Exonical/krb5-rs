@@ -34,7 +34,9 @@ fn test_new_exchange_initial_step_produces_tgs_req() {
             assert_eq!(tgs_req.0.msg_type, 12);
             // Should have PA-TGS-REQ padata
             let padata = tgs_req.0.padata.expect("should have padata");
-            assert!(padata.iter().any(|pa| pa.padata_type == PA_TGS_REQ));
+            assert!(padata
+                .iter()
+                .any(|pa| pa.padata_type == PaDataType::TgsReq as i32));
             // Nonce should be set
             assert_ne!(tgs_req.0.req_body.nonce, 0);
             // sname should be the target service
@@ -51,7 +53,9 @@ fn test_new_exchange_initial_step_produces_tgs_req() {
             assert_ne!(opts_u32 & KdcOptions::RENEWABLE.bits(), 0);
             // PA-PAC-OPTIONS should be present (default pac_options=true)
             assert!(
-                padata.iter().any(|pa| pa.padata_type == PA_PAC_OPTIONS),
+                padata
+                    .iter()
+                    .any(|pa| pa.padata_type == PaDataType::PacOptions as i32),
                 "PA-PAC-OPTIONS should be present by default"
             );
         }
@@ -78,7 +82,9 @@ fn test_pac_options_disabled_omits_padata() {
             let tgs_req: TgsReq = rasn::der::decode(&data).expect("decode TGS-REQ");
             let padata = tgs_req.0.padata.expect("should have padata");
             assert!(
-                !padata.iter().any(|pa| pa.padata_type == PA_PAC_OPTIONS),
+                !padata
+                    .iter()
+                    .any(|pa| pa.padata_type == PaDataType::PacOptions as i32),
                 "PA-PAC-OPTIONS should be absent when disabled"
             );
         }

@@ -255,7 +255,7 @@ fn verify_anonymous(
         .padata
         .iter()
         .flatten()
-        .find(|p| p.padata_type == 147)
+        .find(|p| p.padata_type == PaDataType::PkinitKx as i32)
         .ok_or(BAD)?;
     let enc: EncryptedData = rasn::der::decode(pa.padata_value.as_ref())?;
     let plain = find_etype(as_key.keytype)
