@@ -821,17 +821,9 @@ impl<S: PrincipalStore> Kdc<S> {
         realm: &str,
         status: &str,
     ) -> Result<Option<PrincipalEntry>, KdcError> {
-        // A store that cannot be reached (or is too stale) is an unavailable
-        // service, so clients move on to another KDC: MIT maps
-        // KRB5_KDB_CANTLOCK_DB the same way (do_as_req.c:578-579, 597-598).
         self.measure_store(self.store.lookup(name, realm))
             .await
-            .map_err(|e| match e.kind() {
-                StoreErrorKind::Unavailable | StoreErrorKind::Stale => {
-                    KdcError::new(KDC_ERR_SVC_UNAVAILABLE, status)
-                }
-                _ => KdcError::generic(status),
-            })
+            .map_err(|e| store_lookup_error(e, status))
     }
 
     /// `krb5_db_get_s4u_x509_principal` with the error mapping of
@@ -847,14 +839,10 @@ impl<S: PrincipalStore> Kdc<S> {
         self.measure_store(self.store.lookup_s4u_x509(cert, name, realm, referral_ok))
             .await
             .map_err(|e| match e.kind() {
-                StoreErrorKind::Unavailable | StoreErrorKind::Stale => {
-                    KdcError::new(KDC_ERR_SVC_UNAVAILABLE, status)
+                StoreErrorKind::NameMismatch => {
+                    KdcError::new(KDC_ERR_CLIENT_NAME_MISMATCH, status).with_detail(e)
                 }
-                StoreErrorKind::NameMismatch => KdcError::new(
-                    crate::types::error_codes::KDC_ERR_CLIENT_NAME_MISMATCH,
-                    status,
-                ),
-                _ => KdcError::generic(status),
+                _ => store_lookup_error(e, status),
             })
     }
 
@@ -923,11 +911,25 @@ impl<S: PrincipalStore> Kdc<S> {
         let tgt = self
             .lookup(&name, &self.config.realm, STATUS)
             .await?
-            .ok_or_else(|| KdcError::generic(STATUS))?;
+            .ok_or_else(|| KdcError::generic_from(STATUS, "local TGS principal not found"))?;
         tgt.find_key(None, KvnoSel::Highest, &self.permitted())
-            .ok_or_else(|| KdcError::generic(STATUS))?;
+            .ok_or_else(|| KdcError::generic_from(STATUS, "no permitted local TGS key"))?;
         Ok(tgt)
     }
+}
+
+/// The [`KdcError`] for a failed principal lookup, keeping the store error as
+/// its detail. A store that cannot be reached (or is too stale) is an
+/// unavailable service, so clients move on to another KDC: MIT maps
+/// KRB5_KDB_CANTLOCK_DB the same way (do_as_req.c:578-579, 597-598).
+fn store_lookup_error(e: StoreError, status: &str) -> KdcError {
+    let err = match e.kind() {
+        StoreErrorKind::Unavailable | StoreErrorKind::Stale => {
+            KdcError::new(KDC_ERR_SVC_UNAVAILABLE, status)
+        }
+        _ => KdcError::generic(status),
+    };
+    err.with_detail(e)
 }
 
 /// Random session key of `etype` (MIT `krb5_c_make_random_key`).
@@ -1049,6 +1051,20 @@ mod tests {
             .handle_summarized(&[1, 2, 3], Transport::Udp)
             .await;
         assert_eq!(decode(&reply).error_code, KRB_AP_ERR_MSG_TYPE);
+    }
+
+    #[test]
+    fn store_lookup_error_keeps_cause() {
+        for (kind, code) in [
+            (StoreErrorKind::Unavailable, KDC_ERR_SVC_UNAVAILABLE),
+            (StoreErrorKind::Stale, KDC_ERR_SVC_UNAVAILABLE),
+            (StoreErrorKind::Corrupt, KRB_ERR_GENERIC),
+        ] {
+            let err = store_lookup_error(StoreError::new(kind, "boom"), "LOOKING_UP_SERVER");
+            assert_eq!(err.code, code);
+            assert_eq!(err.e_text.as_deref(), Some("LOOKING_UP_SERVER"));
+            assert_eq!(err.detail.as_deref(), Some("principal store error: boom"));
+        }
     }
 
     #[tokio::test]

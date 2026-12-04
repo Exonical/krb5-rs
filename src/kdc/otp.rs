@@ -361,7 +361,8 @@ pub(crate) async fn verify(
         .map_err(|_| failed())?;
     verify_nonce(&plain, armor, now, clockskew)?;
     let config = config.ok_or_else(failed)?;
-    let tokens = tokens(types, config, principal).map_err(|_| otp_failed("OTP_BAD_CONFIG"))?;
+    let tokens = tokens(types, config, principal)
+        .map_err(|e| otp_failed("OTP_BAD_CONFIG").with_detail(e))?;
     let value = req
         .otp_value
         .as_ref()
@@ -392,7 +393,7 @@ pub(crate) async fn verify(
             tok.ty.retries,
         )
         .await
-        .map_err(|_| otp_failed("OTP_RADIUS_UNREACHABLE"))?;
+        .map_err(|e| otp_failed("OTP_RADIUS_UNREACHABLE").with_detail(e))?;
         if rsp.code == crate::krad::code::ACCESS_ACCEPT {
             return Ok(tok
                 .indicators
