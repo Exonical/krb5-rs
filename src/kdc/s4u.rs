@@ -21,8 +21,8 @@ use crate::pac::{unparse_name, Pac};
 use crate::protocol::ap::decrypt_ticket;
 use crate::types::error_codes::*;
 use crate::types::{
-    Checksum, EncTicketPart, EncryptionKey, KdcOptions, KdcReq, PaData, PaDataType, PaForUser,
-    PaPacOptions, PaS4uX509User, PrincipalName, S4uUserId, Ticket, TicketFlags,
+    Checksum, CksumType, EncTicketPart, EncryptionKey, KdcOptions, KdcReq, PaData, PaDataType,
+    PaForUser, PaPacOptions, PaS4uX509User, PrincipalName, S4uUserId, Ticket, TicketFlags,
     PA_PAC_OPTIONS_RBCD, S4U_OPTS_USE_REPLY_KEY_USAGE,
 };
 
@@ -94,7 +94,7 @@ fn raw_checksum(cksum_type: i32, key: &EncryptionKey, usage: i32, data: &[u8]) -
 /// Whether `cksum_type` is a keyed type this KDC can compute
 /// (`krb5_c_is_keyed_cksum`).
 fn is_keyed(cksum_type: i32) -> bool {
-    matches!(cksum_type, CKSUMTYPE_HMAC_MD5 | 15 | 16 | 19 | 20)
+    CksumType::try_from(cksum_type).is_ok_and(CksumType::is_keyed)
 }
 
 fn verify_raw(cksum: &Checksum, key: &EncryptionKey, usage: i32, data: &[u8]) -> bool {

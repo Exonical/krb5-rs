@@ -77,10 +77,14 @@ impl AuthContext {
         let profile = match find_cksumtype(safe.cksum.cksumtype) {
             Ok(p) => p,
             Err(_) => {
-                // Known unkeyed collision-proof types → InappCksum
-                // (krb5_c_is_keyed_cksum false); unknown → SumTypeNoSupp.
-                return Err(match safe.cksum.cksumtype {
-                    1..=8 | 12 | 14 => ApError::InappCksum.into(),
+                // Unkeyed types (krb5_c_is_keyed_cksum false) and the
+                // unimplemented DES/3DES numbers → InappCksum, except
+                // NIST-SHA; anything else → SumTypeNoSupp.
+                return Err(match CksumType::try_from(safe.cksum.cksumtype) {
+                    Ok(t) if t.is_unkeyed() && t != CksumType::NistSha => {
+                        ApError::InappCksum.into()
+                    }
+                    Err(3..=8 | 12) => ApError::InappCksum.into(),
                     _ => ApError::SumTypeNoSupp.into(),
                 });
             }

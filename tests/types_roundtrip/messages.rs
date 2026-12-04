@@ -237,5 +237,19 @@ fn test_enc_type_conversion() {
 fn test_cksum_type_conversion() {
     assert_eq!(CksumType::try_from(-138), Ok(CksumType::HmacMd5));
     assert_eq!(CksumType::try_from(16), Ok(CksumType::HmacSha196Aes256));
+    assert_eq!(CksumType::try_from(9), Ok(CksumType::NistSha));
+    assert_eq!(CksumType::try_from(12), Err(12));
+}
+
+#[test]
+fn test_cksum_type_keyed_classification() {
+    let keyed: Vec<i32> = (-200..=200)
+        .filter(|&t| CksumType::try_from(t).is_ok_and(CksumType::is_keyed))
+        .collect();
+    assert_eq!(keyed, [-138, 15, 16, 19, 20]);
+    let unkeyed: Vec<i32> = (-200..=200)
+        .filter(|&t| CksumType::try_from(t).is_ok_and(CksumType::is_unkeyed))
+        .collect();
+    assert_eq!(unkeyed, [1, 2, 7, 9, 14]);
 }
 

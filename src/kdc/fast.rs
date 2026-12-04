@@ -14,7 +14,7 @@ use crate::crypto::{find_cksumtype, find_etype, fx_cf2, key_usage};
 use crate::protocol::ap::{ApError, AuthContext, AuthContextFlags, KeySource};
 use crate::types::error_codes::*;
 use crate::types::{
-    ApReq, Checksum, EncryptedData, EncryptionKey, KdcReq, KrbErrorMsg, KrbFastArmor,
+    ApReq, Checksum, CksumType, EncryptedData, EncryptionKey, KdcReq, KrbErrorMsg, KrbFastArmor,
     KrbFastArmoredRep, KrbFastFinished, KrbFastReq, KrbFastResponse, PaData, PaDataType,
     PaFxFastReply, PaFxFastRequest, PrincipalName, Ticket,
 };
@@ -28,6 +28,10 @@ const FAST_OPTION_HIDE_CLIENT_NAMES: u32 = 0x4000_0000;
 const UNSUPPORTED_CRITICAL_FAST_OPTIONS: u32 = 0xbfff_0000;
 /// KRB5_NT_WELLKNOWN.
 const NT_WELLKNOWN: i32 = 11;
+
+fn unkeyed_fast_req_cksum() -> KdcError {
+    KdcError::new(KDC_ERR_POLICY, "Unkeyed checksum used in fast_req")
+}
 
 /// Per-request FAST state (MIT `struct kdc_request_state`, reqstate.h).
 #[derive(Debug, Clone)]
@@ -343,8 +347,9 @@ impl<S: PrincipalStore> Kdc<S> {
 
         // krb5_c_verify_checksum + krb5_c_is_keyed_cksum (:207-224).
         let cksum = &armored.req_checksum;
-        match cksum.cksumtype {
-            15 | 16 | 19 | 20 => {
+        // find_cksumtype has no HMAC-MD5 profile: -138 is SUMTYPE_NOSUPP.
+        match CksumType::try_from(cksum.cksumtype) {
+            Ok(t) if t.is_keyed() && t != CksumType::HmacMd5 => {
                 let cprofile = find_cksumtype(cksum.cksumtype)
                     .map_err(|_| KdcError::new(KDC_ERR_SUMTYPE_NOSUPP, STATUS))?;
                 if cprofile.etype() != armor_key.keytype {
@@ -364,12 +369,9 @@ impl<S: PrincipalStore> Kdc<S> {
                         )
                     })?;
             }
-            1..=14 => {
-                return Err(KdcError::new(
-                    KDC_ERR_POLICY,
-                    "Unkeyed checksum used in fast_req",
-                ))
-            }
+            // Unkeyed types, and the unimplemented DES/3DES numbers 3-13.
+            Ok(t) if t.is_unkeyed() => return Err(unkeyed_fast_req_cksum()),
+            Err(3..=13) => return Err(unkeyed_fast_req_cksum()),
             _ => return Err(KdcError::new(KDC_ERR_SUMTYPE_NOSUPP, STATUS)),
         }
 

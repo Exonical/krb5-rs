@@ -29,7 +29,7 @@ use crate::protocol::transit::{
 };
 use crate::types::error_codes::*;
 use crate::types::{
-    ApOptions, ApReq, AuthorizationDataElement, Checksum, EncKdcRepPart, EncTgsRepPart,
+    ApOptions, ApReq, AuthorizationDataElement, Checksum, CksumType, EncKdcRepPart, EncTgsRepPart,
     EncryptedData, EncryptionKey, KdcOptions, KdcRep, KdcReq, KerberosFlags, KerberosTime,
     LastReqEntry, PaDataType, PrincipalName, TgsRep, TicketFlags, TransitedEncoding,
 };
@@ -87,11 +87,10 @@ fn comp_cksum(session: &EncryptionKey, body: &[u8], cksum: &Checksum) -> Result<
     use md5::Digest as _;
 
     const STATUS: &str = "PROCESS_TGS";
-    let unkeyed = match cksum.cksumtype {
-        15 | 16 | 19 | 20 => None,
-        // CKSUMTYPE_RSA_MD5, CKSUMTYPE_NIST_SHA, CKSUMTYPE_SHA1.
-        7 => Some(md5::Md5::digest(body).to_vec()),
-        9 | 14 => Some(sha1::Sha1::digest(body).to_vec()),
+    let unkeyed = match CksumType::try_from(cksum.cksumtype) {
+        Ok(t) if t.is_keyed() => None,
+        Ok(CksumType::RsaMd5) => Some(md5::Md5::digest(body).to_vec()),
+        Ok(CksumType::NistSha | CksumType::Sha1) => Some(sha1::Sha1::digest(body).to_vec()),
         _ => return Err(KdcError::new(KDC_ERR_SUMTYPE_NOSUPP, STATUS)),
     };
     if let Some(digest) = unkeyed {
