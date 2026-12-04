@@ -212,8 +212,21 @@ impl TryFrom<i32> for CksumType {
     }
 }
 
+/// RFC 3961 checksum numbers in the DES/3DES range (3-13) that have no
+/// [`CksumType`] variant; this crate implements none of them.
+pub mod legacy_cksumtype {
+    pub const RSA_MD4_DES: i32 = 3;
+    pub const DES_MAC: i32 = 4;
+    pub const DES_MAC_K: i32 = 5;
+    pub const RSA_MD4_DES_K: i32 = 6;
+    pub const RSA_MD5_DES: i32 = 8;
+    pub const HMAC_SHA1_DES3_KD: i32 = 12;
+    pub const HMAC_SHA1_DES3: i32 = 13;
+}
+
 impl CksumType {
-    /// A keyed type this crate implements (`krb5_c_is_keyed_cksum` true).
+    /// A keyed type (`krb5_c_is_keyed_cksum` true). Includes HMAC-MD5, which
+    /// has no [`crate::crypto::find_cksumtype`] profile; see [`Self::has_profile`].
     pub const fn is_keyed(self) -> bool {
         matches!(
             self,
@@ -222,6 +235,18 @@ impl CksumType {
                 | Self::HmacSha256128Aes128
                 | Self::HmacSha384192Aes256
                 | Self::HmacMd5
+        )
+    }
+
+    /// A type [`crate::crypto::find_cksumtype`] can compute (the AES
+    /// mandatory checksums).
+    pub const fn has_profile(self) -> bool {
+        matches!(
+            self,
+            Self::HmacSha196Aes128
+                | Self::HmacSha196Aes256
+                | Self::HmacSha256128Aes128
+                | Self::HmacSha384192Aes256
         )
     }
 

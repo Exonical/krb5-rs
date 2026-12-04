@@ -31,6 +31,20 @@ fn unkeyed_fast_req_cksum() -> KdcError {
     KdcError::new(KDC_ERR_POLICY, "Unkeyed checksum used in fast_req")
 }
 
+/// Admit only `req_checksum` types with a [`find_cksumtype`] profile:
+/// unkeyed types and every legacy DES/3DES number (3-13) are
+/// KDC_ERR_POLICY, anything else (including HMAC-MD5) SUMTYPE_NOSUPP.
+fn check_req_cksum_type(cksumtype: i32, status: &'static str) -> Result<(), KdcError> {
+    use crate::types::legacy_cksumtype::{HMAC_SHA1_DES3, RSA_MD4_DES};
+
+    match CksumType::try_from(cksumtype) {
+        Ok(t) if t.has_profile() => Ok(()),
+        Ok(t) if t.is_unkeyed() => Err(unkeyed_fast_req_cksum()),
+        Err(RSA_MD4_DES..=HMAC_SHA1_DES3) => Err(unkeyed_fast_req_cksum()),
+        _ => Err(KdcError::new(KDC_ERR_SUMTYPE_NOSUPP, status)),
+    }
+}
+
 /// Per-request FAST state (MIT `struct kdc_request_state`, reqstate.h).
 #[derive(Debug, Clone)]
 pub(crate) struct KdcFastState {
@@ -349,33 +363,25 @@ impl<S: PrincipalStore> Kdc<S> {
 
         // krb5_c_verify_checksum + krb5_c_is_keyed_cksum (:207-224).
         let cksum = &armored.req_checksum;
-        // find_cksumtype has no HMAC-MD5 profile: -138 is SUMTYPE_NOSUPP.
-        match CksumType::try_from(cksum.cksumtype) {
-            Ok(t) if t.is_keyed() && t != CksumType::HmacMd5 => {
-                let cprofile = find_cksumtype(cksum.cksumtype)
-                    .map_err(|_| KdcError::new(KDC_ERR_SUMTYPE_NOSUPP, STATUS))?;
-                if cprofile.etype() != armor_key.keytype {
-                    return Err(KdcError::generic(STATUS));
-                }
-                cprofile
-                    .verify_checksum(
-                        armor_key.key_bytes(),
-                        key_usage::FAST_REQ_CHKSUM,
-                        inputs.checksummed,
-                        cksum.checksum.as_ref(),
-                    )
-                    .map_err(|_| {
-                        KdcError::new(
-                            KRB_AP_ERR_MODIFIED,
-                            "FAST req_checksum invalid; request modified",
-                        )
-                    })?;
-            }
-            // Unkeyed types, and the unimplemented DES/3DES numbers 3-13.
-            Ok(t) if t.is_unkeyed() => return Err(unkeyed_fast_req_cksum()),
-            Err(3..=13) => return Err(unkeyed_fast_req_cksum()),
-            _ => return Err(KdcError::new(KDC_ERR_SUMTYPE_NOSUPP, STATUS)),
+        check_req_cksum_type(cksum.cksumtype, STATUS)?;
+        let cprofile = find_cksumtype(cksum.cksumtype)
+            .map_err(|_| KdcError::new(KDC_ERR_SUMTYPE_NOSUPP, STATUS))?;
+        if cprofile.etype() != armor_key.keytype {
+            return Err(KdcError::generic(STATUS));
         }
+        cprofile
+            .verify_checksum(
+                armor_key.key_bytes(),
+                key_usage::FAST_REQ_CHKSUM,
+                inputs.checksummed,
+                cksum.checksum.as_ref(),
+            )
+            .map_err(|_| {
+                KdcError::new(
+                    KRB_AP_ERR_MODIFIED,
+                    "FAST req_checksum invalid; request modified",
+                )
+            })?;
 
         let options = options_word(&fast_req.fast_options);
         if options & UNSUPPORTED_CRITICAL_FAST_OPTIONS != 0 {
@@ -695,5 +701,21 @@ mod tests {
             armored.reply_key(&existing).expect("key").key_bytes(),
             expected.key_bytes()
         );
+    }
+
+    #[test]
+    fn req_checksum_type_policy_and_nosupp_sets() {
+        let codes = |want: i32| -> Vec<i32> {
+            (-200..=200)
+                .filter(|&t| {
+                    check_req_cksum_type(t, "FIND_FAST").map_or_else(|e| e.code, |()| 0) == want
+                })
+                .collect()
+        };
+        assert_eq!(codes(0), [15, 16, 19, 20]);
+        assert_eq!(codes(KDC_ERR_POLICY), (1..=14).collect::<Vec<_>>());
+        let nosupp = codes(KDC_ERR_SUMTYPE_NOSUPP);
+        assert_eq!(nosupp.len(), 401 - 4 - 14);
+        assert!(nosupp.contains(&-138));
     }
 }

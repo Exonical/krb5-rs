@@ -70,14 +70,18 @@ impl AuthContext {
         let profile = match find_cksumtype(safe.cksum.cksumtype) {
             Ok(p) => p,
             Err(_) => {
-                // Unkeyed types (krb5_c_is_keyed_cksum false) and the
-                // unimplemented DES/3DES numbers → InappCksum, except
-                // NIST-SHA; anything else → SumTypeNoSupp.
+                // Unkeyed types (krb5_c_is_keyed_cksum false) except
+                // NIST-SHA, and the legacy DES/3DES numbers MIT still lists
+                // → InappCksum; anything else → SumTypeNoSupp.
+                use crate::types::legacy_cksumtype::{
+                    HMAC_SHA1_DES3_KD, RSA_MD4_DES, RSA_MD4_DES_K, RSA_MD5_DES,
+                };
                 return Err(match CksumType::try_from(safe.cksum.cksumtype) {
-                    Ok(t) if t.is_unkeyed() && t != CksumType::NistSha => {
+                    Ok(CksumType::NistSha) => ApError::SumTypeNoSupp.into(),
+                    Ok(t) if t.is_unkeyed() => ApError::InappCksum.into(),
+                    Err(RSA_MD4_DES..=RSA_MD4_DES_K | RSA_MD5_DES | HMAC_SHA1_DES3_KD) => {
                         ApError::InappCksum.into()
                     }
-                    Err(3..=8 | 12) => ApError::InappCksum.into(),
                     _ => ApError::SumTypeNoSupp.into(),
                 });
             }

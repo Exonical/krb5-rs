@@ -7,7 +7,8 @@
 
 use crate::crypto::{find_cksumtype, find_etype};
 use crate::types::{
-    AuthorizationDataElement, EncTicketPart, EncryptionKey, NameType, PrincipalName,
+    legacy_cksumtype, AuthorizationDataElement, CksumType, EncTicketPart, EncryptionKey, NameType,
+    PrincipalName,
 };
 
 /// KERB_VALIDATION_INFO (logon information).
@@ -355,21 +356,22 @@ impl Pac {
             return Err(PacError::BadMsize);
         }
         let cksumtype = le32(buf);
-        if ty == PAC_SERVER_CHECKSUM && cksumtype == 14 {
+        if ty == PAC_SERVER_CHECKSUM && cksumtype == CksumType::Sha1 as u32 {
             return Err(PacError::SumtypeNoSupp);
         }
-        let len = match cksumtype {
-            15 | 16 => 12,
-            19 => 16,
-            20 => 24,
-            // Keyed types this crate cannot compute (hmac-sha1-des3, hmac-md5).
-            12 | 0xFFFF_FF76 => return Err(PacError::SumtypeNoSupp),
-            _ => return Err(PacError::Generic("unkeyed PAC checksum type".into())),
-        };
+        let profile = find_cksumtype(cksumtype as i32).map_err(|_| {
+            match CksumType::try_from(cksumtype as i32) {
+                // Keyed types this crate cannot compute.
+                Ok(CksumType::HmacMd5) | Err(legacy_cksumtype::HMAC_SHA1_DES3_KD) => {
+                    PacError::SumtypeNoSupp
+                }
+                _ => PacError::Generic("unkeyed PAC checksum type".into()),
+            }
+        })?;
+        let len = profile.checksum_size();
         if len > buf.len() - PAC_SIGNATURE_DATA_LENGTH {
             return Err(PacError::BadMsize);
         }
-        let profile = find_cksumtype(cksumtype as i32).map_err(|_| PacError::SumtypeNoSupp)?;
         if profile.etype() != key.keytype {
             return Err(PacError::BadEnctype);
         }
@@ -474,12 +476,9 @@ impl Pac {
     fn insert_checksum(&mut self, ty: u32, key: &EncryptionKey) -> Result<(u32, usize)> {
         let profile = find_etype(key.keytype).map_err(|_| PacError::BadEnctype)?;
         let cksumtype = profile.checksum_type() as u32;
-        let len = match cksumtype {
-            15 | 16 => 12,
-            19 => 16,
-            20 => 24,
-            _ => return Err(PacError::SumtypeNoSupp),
-        };
+        let len = find_cksumtype(cksumtype as i32)
+            .map_err(|_| PacError::SumtypeNoSupp)?
+            .checksum_size();
         match self.locate(ty) {
             Ok(b) => {
                 if b.size as usize != PAC_SIGNATURE_DATA_LENGTH + len {
