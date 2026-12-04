@@ -6,7 +6,6 @@ use std::io::{BufRead, Read};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use krb5_rs::ccache::{
     is_config_principal, parse_principal, resolve, unparse_name, AnyCcache, CcContext,
@@ -15,12 +14,12 @@ use krb5_rs::ccache::{
 use krb5_rs::client::vfy::VerifyInitCredsOptions;
 use krb5_rs::profile::{string_to_deltat, Profile};
 use krb5_rs::protocol::{AsExchange, AsExchangeConfig, Credential};
-use krb5_rs::types::{KdcOptions, KerberosFlags, PrincipalName};
+use krb5_rs::types::PrincipalName;
 use krb5_rs::Krb5Error;
 use krb5_rs_clients::tktutil::cc_message;
 use krb5_rs_clients::{
-    com_err, kerberos_client, krb5_message, libdefault_boolean, libdefault_string, progname,
-    runtime, sname_to_principal, syslog, Getopt,
+    apply_gic_libdefaults, com_err, kerberos_client, krb5_message, libdefault_string, progname,
+    runtime, sname_to_principal, syslog, Getopt, GicOverrides,
 };
 
 /// libc calls with no safe std equivalent.
@@ -792,34 +791,16 @@ impl Ksu {
                 read_password(&p.prompt).ok().map(|s| (*s).clone())
             },
         )));
-        let mut kopt = KdcOptions::empty();
-        if o.forwardable
-            .unwrap_or_else(|| libdefault_boolean(p, r, "forwardable").unwrap_or(false))
-        {
-            kopt |= KdcOptions::FORWARDABLE;
-        }
-        if o.proxiable
-            .unwrap_or_else(|| libdefault_boolean(p, r, "proxiable").unwrap_or(false))
-        {
-            kopt |= KdcOptions::PROXIABLE;
-        }
-        if libdefault_boolean(p, r, "canonicalize").unwrap_or(false) {
-            kopt |= KdcOptions::CANONICALIZE;
-        }
-        let deltat = |n: &str| libdefault_string(p, r, n).and_then(|s| string_to_deltat(&s).ok());
-        let tkt_life = o
-            .lifetime
-            .or_else(|| deltat("ticket_lifetime"))
-            .unwrap_or(24 * 60 * 60);
-        let renew_life = o.rlife.or_else(|| deltat("renew_lifetime")).unwrap_or(0);
-        if renew_life > 0 {
-            kopt |= KdcOptions::RENEWABLE;
-        }
-        c.kdc_options = KerberosFlags::new(kopt);
-        c.tkt_lifetime = Duration::from_secs(u64::try_from(tkt_life).unwrap_or(0));
-        c.renew_lifetime = Duration::from_secs(u64::try_from(renew_life).unwrap_or(0));
-        if let Some(s) = libdefault_string(p, r, "default_tkt_enctypes") {
-            c.etypes = krb5_rs::crypto::parse_enctype_list(&s, &c.etypes);
+        let overrides = GicOverrides {
+            forwardable: o.forwardable,
+            proxiable: o.proxiable,
+            canonicalize: false,
+            lifetime: o.lifetime,
+            renew_lifetime: o.rlife,
+        };
+        if let Err(e) = apply_gic_libdefaults(&mut c, p, r, &overrides) {
+            com_err(e, "while getting initial credentials");
+            return (None, false);
         }
         let kc = kerberos_client(&self.profile, r);
         let res = self

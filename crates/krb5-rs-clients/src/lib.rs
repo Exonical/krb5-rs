@@ -261,6 +261,68 @@ pub fn libdefault_boolean(profile: &Profile, realm: &str, name: &str) -> Option<
     })
 }
 
+/// Command-line overrides of the gic libdefaults; `None` (or `false` for
+/// `canonicalize`) falls back to krb5.conf.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GicOverrides {
+    pub forwardable: Option<bool>,
+    pub proxiable: Option<bool>,
+    pub canonicalize: bool,
+    pub lifetime: Option<i32>,
+    pub renew_lifetime: Option<i32>,
+}
+
+/// The libdefaults half of `krb5_get_init_creds` option setup
+/// (get_in_tkt.c:896-1005): KDC options, ticket and renew lifetimes and
+/// `default_tkt_enctypes`. A malformed `ticket_lifetime` or
+/// `renew_lifetime` fails the call, as in MIT.
+pub fn apply_gic_libdefaults(
+    c: &mut krb5_rs::protocol::AsExchangeConfig,
+    profile: &Profile,
+    realm: &str,
+    o: &GicOverrides,
+) -> Result<(), String> {
+    use krb5_rs::types::{KdcOptions, KerberosFlags};
+    let (p, r) = (profile, realm);
+    let mut kopt = KdcOptions::empty();
+    if o.forwardable
+        .unwrap_or_else(|| libdefault_boolean(p, r, "forwardable").unwrap_or(false))
+    {
+        kopt |= KdcOptions::FORWARDABLE;
+    }
+    if o.proxiable
+        .unwrap_or_else(|| libdefault_boolean(p, r, "proxiable").unwrap_or(false))
+    {
+        kopt |= KdcOptions::PROXIABLE;
+    }
+    if o.canonicalize || libdefault_boolean(p, r, "canonicalize").unwrap_or(false) {
+        kopt |= KdcOptions::CANONICALIZE;
+    }
+    let deltat = |name: &str| -> Result<Option<i32>, String> {
+        libdefault_string(p, r, name)
+            .map(|s| krb5_rs::profile::string_to_deltat(&s).map_err(|e| e.to_string()))
+            .transpose()
+    };
+    let tkt_life = match o.lifetime {
+        Some(l) => l,
+        None => deltat("ticket_lifetime")?.unwrap_or(24 * 60 * 60),
+    };
+    let renew_life = match o.renew_lifetime {
+        Some(l) => l,
+        None => deltat("renew_lifetime")?.unwrap_or(0),
+    };
+    if renew_life > 0 {
+        kopt |= KdcOptions::RENEWABLE;
+    }
+    c.kdc_options = KerberosFlags::new(kopt);
+    c.tkt_lifetime = std::time::Duration::from_secs(u64::try_from(tkt_life).unwrap_or(0));
+    c.renew_lifetime = std::time::Duration::from_secs(u64::try_from(renew_life).unwrap_or(0));
+    if let Some(s) = libdefault_string(p, r, "default_tkt_enctypes") {
+        c.etypes = krb5_rs::crypto::parse_enctype_list(&s, &c.etypes);
+    }
+    Ok(())
+}
+
 /// `krb5_prompter_posix` (prompter.c): the prompt goes to stdout and the
 /// reply comes from stdin, with echo off only when stdin is a terminal;
 /// a newline follows the hidden reply either way.
@@ -501,6 +563,55 @@ mod tests {
         assert_eq!(rest, ["-q"]);
         let (v, _) = opts(&["-c"], "c:");
         assert_eq!(v, [('?', None)]);
+    }
+
+    fn gic(conf: &str, o: &GicOverrides) -> Result<krb5_rs::protocol::AsExchangeConfig, String> {
+        let mut c = krb5_rs::protocol::AsExchangeConfig::new(
+            krb5_rs::types::PrincipalName::new_principal("u"),
+            "R",
+        );
+        apply_gic_libdefaults(&mut c, &Profile::parse(conf).unwrap(), "R", o)?;
+        Ok(c)
+    }
+
+    #[test]
+    fn gic_libdefaults_and_overrides() {
+        use krb5_rs::types::KdcOptions;
+        use std::time::Duration;
+        let conf =
+            "[libdefaults]\n forwardable = true\n ticket_lifetime = 10h\n renew_lifetime = 7d\n";
+        let c = gic(conf, &GicOverrides::default()).unwrap();
+        let k = *c.kdc_options;
+        assert!(k.contains(KdcOptions::FORWARDABLE | KdcOptions::RENEWABLE));
+        assert!(!k.contains(KdcOptions::PROXIABLE));
+        assert_eq!(c.tkt_lifetime, Duration::from_secs(10 * 3600));
+        assert_eq!(c.renew_lifetime, Duration::from_secs(7 * 86400));
+        let o = GicOverrides {
+            forwardable: Some(false),
+            proxiable: Some(true),
+            canonicalize: true,
+            lifetime: Some(60),
+            renew_lifetime: Some(0),
+        };
+        let c = gic(conf, &o).unwrap();
+        let k = *c.kdc_options;
+        assert_eq!(k, KdcOptions::PROXIABLE | KdcOptions::CANONICALIZE);
+        assert_eq!(c.tkt_lifetime, Duration::from_secs(60));
+        let c = gic("[libdefaults]\n", &GicOverrides::default()).unwrap();
+        assert_eq!(c.tkt_lifetime, Duration::from_secs(24 * 3600));
+        assert!(!c.kdc_options.contains(KdcOptions::RENEWABLE));
+    }
+
+    #[test]
+    fn gic_malformed_lifetime_fails() {
+        let o = GicOverrides::default();
+        assert!(gic("[libdefaults]\n ticket_lifetime = bogus\n", &o).is_err());
+        assert!(gic("[libdefaults]\n renew_lifetime = 7x\n", &o).is_err());
+        let o = GicOverrides {
+            renew_lifetime: Some(0),
+            ..o
+        };
+        assert!(gic("[libdefaults]\n renew_lifetime = 7x\n", &o).is_ok());
     }
 
     #[test]
