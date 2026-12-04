@@ -324,11 +324,18 @@ fn host_name() -> String {
     }
 }
 
+fn otp_failed(status: &str) -> KdcError {
+    KdcError::new(KDC_ERR_PREAUTH_FAILED, status)
+}
+
 /// `otp_verify` and `on_response` (main.c:277-398, otp_state.c:627-722):
 /// decrypt the request with the armor key, check the nonce or timestamp,
 /// then ask each configured token's RADIUS server in turn. An
 /// Access-Accept returns the indicators to assert; a reject moves to the
-/// next token; a transport failure ends the attempt.
+/// next token; a transport failure ends the attempt. Every failure is
+/// KDC_ERR_PREAUTH_FAILED; the status tells a bad `otp` attribute
+/// (`OTP_BAD_CONFIG`) and a RADIUS transport failure
+/// (`OTP_RADIUS_UNREACHABLE`) apart from a rejected passcode.
 pub(crate) async fn verify(
     types: &[TokenType],
     pa_value: &[u8],
@@ -338,7 +345,7 @@ pub(crate) async fn verify(
     now: i64,
     clockskew: Duration,
 ) -> Result<Vec<String>, KdcError> {
-    let failed = || KdcError::new(KDC_ERR_PREAUTH_FAILED, "PREAUTH_FAILED");
+    let failed = || otp_failed("PREAUTH_FAILED");
     let armor = armor.ok_or_else(failed)?;
     let req: PaOtpRequest = rasn::der::decode(pa_value).map_err(|_| failed())?;
     if req.enc_data.etype != armor.keytype {
@@ -354,7 +361,7 @@ pub(crate) async fn verify(
         .map_err(|_| failed())?;
     verify_nonce(&plain, armor, now, clockskew)?;
     let config = config.ok_or_else(failed)?;
-    let tokens = tokens(types, config, principal).map_err(|_| failed())?;
+    let tokens = tokens(types, config, principal).map_err(|_| otp_failed("OTP_BAD_CONFIG"))?;
     let value = req
         .otp_value
         .as_ref()
@@ -385,7 +392,7 @@ pub(crate) async fn verify(
             tok.ty.retries,
         )
         .await
-        .map_err(|_| failed())?;
+        .map_err(|_| otp_failed("OTP_RADIUS_UNREACHABLE"))?;
         if rsp.code == crate::krad::code::ACCESS_ACCEPT {
             return Ok(tok
                 .indicators
