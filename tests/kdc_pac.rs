@@ -17,6 +17,10 @@ use krb5_rs::types::{
 };
 use krb5_rs::Krb5Error;
 
+#[path = "common/mod.rs"]
+mod common;
+use common::krb_error::kdc_code;
+
 const REALM: &str = "PAC.REALM";
 const PASSWORD: &str = "pac-password";
 
@@ -130,13 +134,6 @@ impl Fix {
         let mut out = tgt.clone();
         out.ticket = ticket;
         out
-    }
-}
-
-fn kdc_code(e: &Krb5Error) -> i32 {
-    match e {
-        Krb5Error::KdcError(m) => m.error_code,
-        other => panic!("expected KDC error, got {other:?}"),
     }
 }
 

@@ -156,38 +156,48 @@ fn map_size(options: &LmdbOptions) -> Result<usize, StoreError> {
         .ok_or_else(|| StoreError::backend("mapsize is too large"))
 }
 
-fn open_main_env(path: &Path, options: &LmdbOptions) -> Result<MainEnv, StoreError> {
+fn env_builder(options: &LmdbOptions, max_dbs: u32) -> Result<EnvOpenOptions, StoreError> {
     let mut builder = EnvOpenOptions::new();
-    builder.max_dbs(2);
+    builder.max_dbs(max_dbs);
     if options.mapsize_mb != 0 {
         builder.map_size(map_size(options)?);
     }
     if options.max_readers != 0 {
         builder.max_readers(options.max_readers);
     }
+    Ok(builder)
+}
+
+fn open_main_env(path: &Path, options: &LmdbOptions) -> Result<MainEnv, StoreError> {
+    let mut builder = env_builder(options, 2)?;
     let mut flags = EnvFlags::NO_SUB_DIR;
     if options.nosync {
         flags |= EnvFlags::NO_SYNC;
     }
+    // SAFETY: NO_SUB_DIR only changes the file layout. NO_SYNC is set only
+    // when the operator configures `nosync`, as in MIT klmdb; it can lose the
+    // most recent commits on a system crash but keeps LMDB's locking intact.
     unsafe {
         builder.flags(flags);
     }
     let builder = builder.read_txn_without_tls();
+    // SAFETY: the file is only modified through LMDB, which coordinates
+    // processes via its lock file (NO_LOCK is never set), and heed refuses a
+    // second open of the same path in this process with `EnvAlreadyOpened`.
     unsafe { builder.open(path) }.map_err(|e| backend("opening principal environment", e))
 }
 
 fn open_lockout_env(path: &Path, options: &LmdbOptions) -> Result<LockoutEnv, StoreError> {
-    let mut builder = EnvOpenOptions::new();
-    builder.max_dbs(1);
-    if options.mapsize_mb != 0 {
-        builder.map_size(map_size(options)?);
-    }
-    if options.max_readers != 0 {
-        builder.max_readers(options.max_readers);
-    }
+    let mut builder = env_builder(options, 1)?;
+    // SAFETY: NO_SUB_DIR only changes the file layout. NO_SYNC matches MIT
+    // klmdb's lockout environment: a system crash may lose recent lockout
+    // counters, which is acceptable, and LMDB's locking stays intact.
     unsafe {
         builder.flags(EnvFlags::NO_SUB_DIR | EnvFlags::NO_SYNC);
     }
+    // SAFETY: the file is only modified through LMDB, which coordinates
+    // processes via its lock file (NO_LOCK is never set), and heed refuses a
+    // second open of the same path in this process with `EnvAlreadyOpened`.
     unsafe { builder.open(path) }.map_err(|e| backend("opening lockout environment", e))
 }
 
