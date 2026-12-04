@@ -7,13 +7,12 @@
 
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpStream, UdpSocket};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
 use crate::locate::{ServerEntry, Transport};
-use crate::transport::MAX_KDC_RESPONSE_SIZE;
+use crate::transport::{read_framed, write_framed};
 
 /// Maximum UDP datagram buffer (sendto_kdc.c uses a 64 KiB buffer).
 const MAX_UDP_SIZE: usize = 65535;
@@ -367,26 +366,13 @@ async fn tcp_io<S>(
     let dead = |tx: &UnboundedSender<ConnEvent>| {
         let _ = tx.send(ConnEvent::Dead(id));
     };
-    let len = u32::try_from(message.len()).unwrap_or(u32::MAX);
-    if stream.write_all(&len.to_be_bytes()).await.is_err()
-        || stream.write_all(&message).await.is_err()
-    {
+    if write_framed(&mut stream, &message).await.is_err() {
         return dead(&tx);
     }
     // Conn is now in READING state (sendto_kdc.c service_tcp_read).
     let _ = tx.send(ConnEvent::Established(id));
-    let mut hdr = [0u8; 4];
-    if stream.read_exact(&mut hdr).await.is_err() {
-        return dead(&tx);
-    }
-    let rlen = u32::from_be_bytes(hdr) as usize;
-    // MAX_KRB5_MESSAGE_LENGTH: a length over 1 MiB kills the connection.
-    if rlen == 0 || rlen > MAX_KDC_RESPONSE_SIZE {
-        return dead(&tx);
-    }
-    let mut buf = vec![0u8; rlen];
-    match stream.read_exact(&mut buf).await {
-        Ok(_) => {
+    match read_framed(&mut stream).await {
+        Ok(buf) => {
             let _ = tx.send(ConnEvent::Reply(id, idx, Transport::Tcp, buf));
         }
         Err(_) => dead(&tx),
