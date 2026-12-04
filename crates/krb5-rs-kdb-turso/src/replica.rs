@@ -621,6 +621,39 @@ impl ReplicaSink for TursoReplica {
     }
 }
 
+/// Make the staged rebuild database current on disk: copy the auth state,
+/// record the checkpoint, fold and sync the log, then point `CURRENT` at it.
+async fn publish(
+    replica: &TursoReplica,
+    old_current: &Inner,
+    inner: &Inner,
+    file_name: &str,
+    snapshot_ts: ReplicationTs,
+) -> Result<(), StoreError> {
+    replica.copy_auth_state(old_current, inner).await?;
+    replica
+        .write_tx(inner, |conn| {
+            Box::pin(async move {
+                write_checkpoint(conn, snapshot_ts, Some(snapshot_ts)).await?;
+                Ok(())
+            })
+        })
+        .await?;
+    // Fold the log into the database file while nobody reads it, then
+    // make both durable before the pointer names the new database.
+    {
+        let conn = inner.conn().await;
+        query(&conn, "PRAGMA wal_checkpoint(TRUNCATE)", Vec::new())
+            .await
+            .map_err(map_err)?;
+    }
+    let dir = &replica.0.dir;
+    for f in sidecars(file_name) {
+        sync_file(&dir.join(f))?;
+    }
+    TursoReplica::write_pointer(dir, file_name)
+}
+
 /// A snapshot being written into a new database (see
 /// [`ReplicaSink::begin_rebuild`]).
 pub struct TursoRebuild {
@@ -654,29 +687,12 @@ impl RebuildWriter for TursoRebuild {
         } = self;
         let _auth_state_guard = replica.0.auth_state_writes.write().await;
         let old_current = replica.current();
-        replica.copy_auth_state(&old_current, &inner).await?;
-        let ts = snapshot_ts;
-        replica
-            .write_tx(&inner, |conn| {
-                Box::pin(async move {
-                    write_checkpoint(conn, ts, Some(ts)).await?;
-                    Ok(())
-                })
-            })
-            .await?;
-        // Fold the log into the database file while nobody reads it, then
-        // make both durable before the pointer names the new database.
-        {
-            let conn = inner.conn().await;
-            query(&conn, "PRAGMA wal_checkpoint(TRUNCATE)", Vec::new())
-                .await
-                .map_err(map_err)?;
+        if let Err(e) = publish(&replica, &old_current, &inner, &file_name, snapshot_ts).await {
+            // `CURRENT` still names the old database: discard the staged one.
+            drop(inner);
+            remove_db_files(&replica.0.dir, &file_name);
+            return Err(e);
         }
-        let dir = &replica.0.dir;
-        for f in sidecars(&file_name) {
-            sync_file(&dir.join(f))?;
-        }
-        TursoReplica::write_pointer(dir, &file_name)?;
         let old = {
             let mut current = replica.0.current.write().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *current, inner)
