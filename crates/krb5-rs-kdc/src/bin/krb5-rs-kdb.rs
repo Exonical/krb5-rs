@@ -2007,6 +2007,15 @@ fn run_admin<S: AdminStore>(admin: &Blocking<S>, cmd: &str, args: Vec<String>, r
     }
 }
 
+/// Parse a `replication` duration flag (`--older-than`, `--timeout`,
+/// `--live-within`). Unlike [`parse_lifetime`], zero is not "no limit"
+/// here: it is `Duration::ZERO`, so `prune --older-than 0` prunes the whole
+/// log up to now and `wait-applied --timeout 0` does not wait.
+#[cfg(feature = "cockroach")]
+fn replication_duration(s: &str) -> std::time::Duration {
+    ok(parse_lifetime(s)).unwrap_or(std::time::Duration::ZERO)
+}
+
 /// Commands against CockroachDB (`db_library = krb5-rs-cockroach`): the
 /// kadmin commands, plus `create`, `stash`, `database migrate` and
 /// `replication status|prune|wait-applied`.
@@ -2247,7 +2256,7 @@ fn cockroach_command(
                 }
                 "prune" => {
                     let older = flag(&mut args, "--older-than").unwrap_or_else(|| usage());
-                    let d = ok(parse_lifetime(&older)).unwrap_or_default();
+                    let d = replication_duration(&older);
                     let (cutoff, deleted) = ok(rt.block_on(store.prune(d)));
                     println!("Pruned {deleted} log rows; pruned_before is now {cutoff}.");
                 }
@@ -2258,14 +2267,12 @@ fn cockroach_command(
                         .unwrap_or_else(|e| fail(e));
                     let timeout = flag(&mut args, "--timeout")
                         .map_or(std::time::Duration::from_secs(30), |t| {
-                            ok(parse_lifetime(&t)).unwrap_or_default()
+                            replication_duration(&t)
                         });
                     let live_within_arg = flag(&mut args, "--live-within");
                     let live_within = live_within_arg
                         .as_deref()
-                        .map_or(std::time::Duration::from_secs(2 * 60), |d| {
-                            ok(parse_lifetime(d)).unwrap_or_default()
-                        });
+                        .map_or(std::time::Duration::from_secs(2 * 60), replication_duration);
                     let live_within_text = live_within_arg.as_deref().unwrap_or("2m");
                     let out = ok(rt.block_on(store.wait_applied(since, timeout, live_within)));
                     println!(
