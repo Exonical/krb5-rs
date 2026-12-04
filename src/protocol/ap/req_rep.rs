@@ -14,7 +14,7 @@ impl AuthContext {
             return Err(ApError::NoTktSupplied.into());
         }
         if opts.etype_negotiation && !opts.mutual_required {
-            return Err(Krb5Error::ReplyValidation(
+            return Err(Krb5Error::InvalidRequest(
                 "etype negotiation requires mutual auth",
             ));
         }
@@ -82,7 +82,7 @@ impl AuthContext {
         let auth = Authenticator {
             authenticator_vno: 5,
             crealm: GeneralString::from_bytes(cred.crealm.as_bytes())
-                .map_err(|_| Krb5Error::ReplyValidation("invalid crealm"))?,
+                .map_err(|_| Krb5Error::InvalidRequest("invalid crealm"))?,
             cname: cred.client.clone(),
             cksum,
             cusec,

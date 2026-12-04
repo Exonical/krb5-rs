@@ -142,7 +142,7 @@ fn tgs_name(realm: &str) -> Result<PrincipalName, Krb5Error> {
         name_string: vec![
             GeneralString::from_bytes(b"krbtgt").expect("ascii"),
             GeneralString::from_bytes(realm.as_bytes())
-                .map_err(|_| Krb5Error::ReplyValidation("invalid realm string"))?,
+                .map_err(|_| Krb5Error::InvalidRequest("invalid realm string"))?,
         ],
     })
 }
@@ -175,7 +175,7 @@ fn convert_to_enterprise(name: &PrincipalName, realm: &str) -> Result<PrincipalN
     Ok(PrincipalName {
         name_type: NameType::Enterprise as i32,
         name_string: vec![GeneralString::from_bytes(&comp)
-            .map_err(|_| Krb5Error::ReplyValidation("invalid principal name"))?],
+            .map_err(|_| Krb5Error::InvalidRequest("invalid principal name"))?],
     })
 }
 
@@ -486,7 +486,7 @@ impl TgsExchange {
             S4uMode::SelfReq(st) => {
                 let (user, realm) = (&st.user, &st.user_realm);
                 let crealm = GeneralString::from_bytes(realm.as_bytes())
-                    .map_err(|_| Krb5Error::ReplyValidation("invalid user realm"))?;
+                    .map_err(|_| Krb5Error::InvalidRequest("invalid user realm"))?;
                 let user_id = S4uUserId {
                     nonce: self.nonce,
                     cname: Some(user.clone()),
