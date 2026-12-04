@@ -273,12 +273,11 @@ mod tests {
 
     #[test]
     fn newest_keytab_keys_reports_read_errors() {
-        let dir = std::env::temp_dir().join(format!("nkk-{}", std::process::id()));
-        std::fs::write(&dir, b"\x05\x02\x00\x00\x00\xff").unwrap();
-        let kt = FileKeytab::new(dir.to_str().unwrap());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"\x05\x02\x00\x00\x00\xff").unwrap();
+        let kt = FileKeytab::new(file.path());
         let me = PrincipalName::new_principal("alice");
         let r = newest_keytab_keys(&kt, &me, "EXAMPLE.COM");
-        std::fs::remove_file(&dir).ok();
         assert!(matches!(r, Err(Krb5Error::Keytab(_))));
     }
 }
