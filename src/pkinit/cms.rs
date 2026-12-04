@@ -427,11 +427,6 @@ pub fn verify(
             "Failed to verify CMS message: unknown digest",
         )
     })?;
-    if econtent_type.content != expected_type {
-        // Verification runs before the eContentType comparison in MIT, but
-        // either failure ends in an error for the same input; keep the
-        // MIT message for the type check.
-    }
     let content = econtent.clone().ok_or_else(|| bad_sig("no content"))?;
     let sig_alg: rasn_pkix::AlgorithmIdentifier =
         rasn::der::decode(sig_alg_tlv.whole).map_err(|_| bad_sig("bad signature algorithm"))?;
@@ -473,6 +468,9 @@ pub fn verify(
         return Err(bad_sig("Failed to verify CMS message"));
     }
 
+    // Checked after signature verification to match MIT's error ordering;
+    // either failure ends in an error for the same input, but this keeps
+    // MIT's message for the type check.
     if econtent_type.content != expected_type {
         return Err(preauth("wrong oid"));
     }

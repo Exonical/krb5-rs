@@ -309,9 +309,9 @@ pub mod kdb_flags {
 }
 
 /// `KRB5_AS_REQ`.
-pub const MSG_AS_REQ: i32 = 10;
+pub const MSG_AS_REQ: i32 = crate::types::MessageType::AsReq as i32;
 /// `KRB5_TGS_REQ`.
-pub const MSG_TGS_REQ: i32 = 12;
+pub const MSG_TGS_REQ: i32 = crate::types::MessageType::TgsReq as i32;
 
 /// A principal and its realm.
 pub type Principal = (crate::types::PrincipalName, String);

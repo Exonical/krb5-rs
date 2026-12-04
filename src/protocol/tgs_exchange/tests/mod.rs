@@ -34,7 +34,9 @@ fn test_new_exchange_initial_step_produces_tgs_req() {
             assert_eq!(tgs_req.0.msg_type, 12);
             // Should have PA-TGS-REQ padata
             let padata = tgs_req.0.padata.expect("should have padata");
-            assert!(padata.iter().any(|pa| pa.padata_type == PA_TGS_REQ));
+            assert!(padata
+                .iter()
+                .any(|pa| pa.padata_type == PaDataType::TgsReq as i32));
             // Nonce should be set
             assert_ne!(tgs_req.0.req_body.nonce, 0);
             // sname should be the target service
@@ -51,7 +53,9 @@ fn test_new_exchange_initial_step_produces_tgs_req() {
             assert_ne!(opts_u32 & KdcOptions::RENEWABLE.bits(), 0);
             // PA-PAC-OPTIONS should be present (default pac_options=true)
             assert!(
-                padata.iter().any(|pa| pa.padata_type == PA_PAC_OPTIONS),
+                padata
+                    .iter()
+                    .any(|pa| pa.padata_type == PaDataType::PacOptions as i32),
                 "PA-PAC-OPTIONS should be present by default"
             );
         }
@@ -78,7 +82,9 @@ fn test_pac_options_disabled_omits_padata() {
             let tgs_req: TgsReq = rasn::der::decode(&data).expect("decode TGS-REQ");
             let padata = tgs_req.0.padata.expect("should have padata");
             assert!(
-                !padata.iter().any(|pa| pa.padata_type == PA_PAC_OPTIONS),
+                !padata
+                    .iter()
+                    .any(|pa| pa.padata_type == PaDataType::PacOptions as i32),
                 "PA-PAC-OPTIONS should be absent when disabled"
             );
         }
@@ -516,10 +522,15 @@ fn test_s4u2self_by_certificate_sends_it_without_pa_for_user() {
     };
     let req: TgsReq = rasn::der::decode(&data).expect("TGS-REQ");
     let padata = req.0.padata.expect("padata");
-    assert!(!padata.iter().any(|p| p.padata_type == 129), "PA-FOR-USER");
+    assert!(
+        !padata
+            .iter()
+            .any(|p| p.padata_type == PaDataType::ForUser as i32),
+        "PA-FOR-USER"
+    );
     let pa = padata
         .iter()
-        .find(|p| p.padata_type == 130)
+        .find(|p| p.padata_type == PaDataType::S4uX509User as i32)
         .expect("PA-S4U-X509-USER");
     let x: PaS4uX509User = rasn::der::decode(pa.padata_value.as_ref()).expect("decode");
     assert_eq!(

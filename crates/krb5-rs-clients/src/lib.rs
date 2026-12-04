@@ -348,10 +348,11 @@ pub fn prompt_password(prompt: &str) -> std::io::Result<String> {
 
 /// The `krb5_err.et` / `com_err` text for a library error.
 pub fn krb5_message(e: &krb5_rs::Krb5Error) -> String {
+    use krb5_rs::types::error_codes::{KDC_ERR_C_PRINCIPAL_UNKNOWN, KDC_ERR_S_PRINCIPAL_UNKNOWN};
     use krb5_rs::Krb5Error as E;
     match e {
         // get_in_tkt.c:1936-1946 and gc_via_tkt.c:202-214 name the principal.
-        E::KdcError(m) if m.error_code == 6 && m.cname.is_some() => {
+        E::KdcError(m) if m.error_code == KDC_ERR_C_PRINCIPAL_UNKNOWN && m.cname.is_some() => {
             let (Some(c), Some(r)) = (&m.cname, &m.crealm) else {
                 return "Client not found in Kerberos database".into();
             };
@@ -360,7 +361,7 @@ pub fn krb5_message(e: &krb5_rs::Krb5Error) -> String {
                 krb5_rs::ccache::unparse_name(c, &String::from_utf8_lossy(r.as_ref()))
             )
         }
-        E::KdcError(m) if m.error_code == 7 => format!(
+        E::KdcError(m) if m.error_code == KDC_ERR_S_PRINCIPAL_UNKNOWN => format!(
             "Server {} not found in Kerberos database",
             krb5_rs::ccache::unparse_name(&m.sname, &String::from_utf8_lossy(m.realm.as_ref()))
         ),

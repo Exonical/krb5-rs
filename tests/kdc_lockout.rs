@@ -123,7 +123,18 @@ fn lockout_kdc(entries: &[PrincipalEntry], p: Policy, config: KdcConfig) -> Lock
     Lockout { kdc, state }
 }
 
-/// Outcome of one AS attempt: 0 for a ticket, else the KRB-ERROR code and text.
+/// The code and e-text of `reply` if it is a KRB-ERROR.
+fn krb_error_of(reply: &[u8]) -> Option<(i32, String)> {
+    let e = rasn::der::decode::<KrbErrorMsg>(reply).ok()?;
+    let text = e
+        .e_text
+        .map(|t| String::from_utf8_lossy(t.as_bytes()).to_string())
+        .unwrap_or_default();
+    Some((e.error_code, text))
+}
+
+/// Outcome of one AS attempt: 0 for a ticket, else the KRB-ERROR code and text
+/// of the last reply. Panics on a client-side error with no KRB-ERROR reply.
 async fn attempt_as<S: krb5_rs::kdc::PrincipalStore>(
     kdc: &Kdc<S>,
     user: &PrincipalName,
@@ -133,25 +144,18 @@ async fn attempt_as<S: krb5_rs::kdc::PrincipalStore>(
     let config = AsExchangeConfig::new(user.clone(), REALM);
     let mut exchange = AsExchange::new(config, password);
     let mut reply = Vec::new();
-    let mut last_error = (0, String::new());
+    let mut last_error = None;
     for _ in 0..8 {
         match exchange.step(&reply) {
             Ok(StepResult::SendToKdc { data, .. }) | Ok(StepResult::RetryTcp { data, .. }) => {
                 reply = kdc.handle_at(&data, now).await;
-                if let Ok(e) = rasn::der::decode::<KrbErrorMsg>(&reply) {
-                    last_error = (
-                        e.error_code,
-                        e.e_text
-                            .map(|t| String::from_utf8_lossy(t.as_bytes()).to_string())
-                            .unwrap_or_default(),
-                    );
-                }
+                last_error = krb_error_of(&reply);
             }
             Ok(StepResult::Complete) => return (0, String::new()),
-            Err(_) => return last_error,
+            Err(e) => return last_error.unwrap_or_else(|| panic!("AS client error: {e}")),
         }
     }
-    last_error
+    last_error.expect("AS exchange did not complete")
 }
 
 async fn login<S: krb5_rs::kdc::PrincipalStore>(kdc: &Kdc<S>, user: &PrincipalName) -> Credential {
@@ -168,29 +172,23 @@ async fn login<S: krb5_rs::kdc::PrincipalStore>(kdc: &Kdc<S>, user: &PrincipalNa
     }
 }
 
+/// Outcome of one TGS attempt, as for [`attempt_as`].
 async fn tgs<S: krb5_rs::kdc::PrincipalStore>(kdc: &Kdc<S>, tgt: &Credential) -> (i32, String) {
     let mut exchange = TgsExchange::new(tgt.clone(), service(), TgsOptions::default());
     let mut reply = Vec::new();
-    let mut last_error = (0, String::new());
+    let mut last_error = None;
     for _ in 0..4 {
         match exchange.step(&reply) {
             Ok(TgsStepResult::SendToKdc { data, .. })
             | Ok(TgsStepResult::RetryTcp { data, .. }) => {
                 reply = kdc.handle(&data).await;
-                if let Ok(e) = rasn::der::decode::<KrbErrorMsg>(&reply) {
-                    last_error = (
-                        e.error_code,
-                        e.e_text
-                            .map(|t| String::from_utf8_lossy(t.as_bytes()).to_string())
-                            .unwrap_or_default(),
-                    );
-                }
+                last_error = krb_error_of(&reply);
             }
             Ok(TgsStepResult::Complete) => return (0, String::new()),
-            Err(_) => return last_error,
+            Err(e) => return last_error.unwrap_or_else(|| panic!("TGS client error: {e}")),
         }
     }
-    last_error
+    last_error.expect("TGS exchange did not complete")
 }
 
 // ------------------------------------------------------------ lockout
