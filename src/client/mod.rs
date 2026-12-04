@@ -40,7 +40,7 @@ use crate::transport::KdcTransport;
 use crate::types::PrincipalName;
 use crate::Krb5Error;
 
-pub use canonprinc::{canonicalize_hostname, CanonHost, HostCanonicalization};
+pub use canonprinc::{canonicalize_hostname, split_trailer, CanonHost, HostCanonicalization};
 pub use creds::{CredsRequest, GcOptions};
 pub use gss_cred::{default_client_keytab_name, CredStore};
 pub use primary::{get_tgt, is_unreach, with_primary_fallback};

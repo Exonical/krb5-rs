@@ -407,14 +407,15 @@ pub fn sname_to_principal_with(
     host: Option<&str>,
     sname: &str,
 ) -> (krb5_rs::types::PrincipalName, String) {
-    use krb5_rs::client::{canonicalize_hostname, CanonHost};
+    use krb5_rs::client::{canonicalize_hostname, split_trailer, CanonHost};
     let host = match host {
         Some(h) => h.to_string(),
         None => krb5_rs::kdc::kdb::kprop::local_hostname()
             .unwrap_or_else(|e| fail(e, "while generating service name", 1)),
     };
     if canon.dns_canonicalize_hostname == CanonHost::Fallback {
-        let h = host.to_ascii_lowercase();
+        let (hostonly, trailer) = split_trailer(&host);
+        let h = format!("{}{trailer}", hostonly.to_ascii_lowercase());
         return (
             krb5_rs::types::PrincipalName::new_srv_hst(sname, &h),
             String::new(),
@@ -520,5 +521,16 @@ mod tests {
             krb5_rs::types::PrincipalName::new_srv_hst("host", "foo.example.com")
         );
         assert_eq!(realm, "");
+        let (p, _) = sname_to_principal_with(
+            &rt,
+            &profile,
+            &canon,
+            Some("FOO.Example.COM:Reporting"),
+            "host",
+        );
+        assert_eq!(
+            p,
+            krb5_rs::types::PrincipalName::new_srv_hst("host", "foo.example.com:Reporting")
+        );
     }
 }
