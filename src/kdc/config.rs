@@ -467,11 +467,10 @@ impl RealmConfig {
             .unwrap_or_else(|| udp_str.clone());
 
         let mut kdc = KdcConfig::new(realm);
-        kdc.max_life = Duration::from_secs(u64::try_from(max_life).unwrap_or(0));
-        kdc.max_renewable_life =
-            Duration::from_secs(u64::try_from(max_renewable_life).unwrap_or(0));
+        kdc.max_life = non_negative_secs("max_life", max_life)?;
+        kdc.max_renewable_life = non_negative_secs("max_renewable_life", max_renewable_life)?;
         kdc.supported_enctypes = supported_enctypes;
-        kdc.clockskew = Duration::from_secs(u64::try_from(clockskew).unwrap_or(0));
+        kdc.clockskew = non_negative_secs("clockskew", clockskew)?;
         kdc.max_dgram_reply_size = usize::try_from(max_dgram).unwrap_or(MAX_DGRAM_SIZE);
         kdc.realm_profile = krb5_conf.cloned();
         kdc.host_based_services = service_list(kdc_conf, realm, "host_based_services");
@@ -594,9 +593,10 @@ impl RealmConfig {
             supported_keysalts,
             default_principal_expiration,
             default_principal_flags: default_principal_flags.set,
-            admin_max_renewable_life: Duration::from_secs(
-                u64::try_from(admin_max_renewable_life).unwrap_or(0),
-            ),
+            admin_max_renewable_life: non_negative_secs(
+                "max_renewable_life",
+                admin_max_renewable_life,
+            )?,
             udp_listen: parse_listen_addresses(&udp_str, DEFAULT_PORT)?,
             tcp_listen: parse_listen_addresses(&tcp_str, DEFAULT_PORT)?,
             unix_listen: parse_listen_paths(&udp_str),
@@ -718,6 +718,13 @@ fn deltat(p: &Profile, names: &[&str], default: i32) -> Result<i32, ConfigError>
     Ok(p.get_deltat(names, default)?)
 }
 
+/// Convert a parsed deltat to a `Duration`, rejecting negative values.
+fn non_negative_secs(name: &str, secs: i32) -> Result<Duration, ConfigError> {
+    u64::try_from(secs)
+        .map(Duration::from_secs)
+        .map_err(|_| ConfigError::Invalid(format!("{name}: negative duration {secs}s")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,6 +828,36 @@ default_principal_flags = +preauth\n    }\n";
         let kdc = profile("[realms]\n R = {\n }\n");
         let krb5 = profile("[libdefaults]\n permitted_enctypes = rc4\n");
         assert!(RealmConfig::from_profiles(&kdc, Some(&krb5), "R").is_err());
+    }
+
+    #[test]
+    fn from_profiles_rejects_negative_durations() {
+        for key in ["max_life", "max_renewable_life"] {
+            let kdc = profile(&format!("[realms]\n R = {{\n {key} = -1h\n }}\n"));
+            let err = RealmConfig::from_profiles(&kdc, None, "R").expect_err(key);
+            assert!(
+                matches!(err, ConfigError::Invalid(ref m) if m.contains(key)),
+                "{err}"
+            );
+        }
+        let kdc = profile("[realms]\n R = {\n }\n");
+        let krb5 = profile("[libdefaults]\n clockskew = -5m\n");
+        let err = RealmConfig::from_profiles(&kdc, Some(&krb5), "R").expect_err("clockskew");
+        assert!(
+            matches!(err, ConfigError::Invalid(ref m) if m.contains("clockskew")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn from_profiles_keeps_zero_durations() {
+        let kdc = profile("[realms]\n R = {\n max_life = 0\n max_renewable_life = 0\n }\n");
+        let krb5 = profile("[libdefaults]\n clockskew = 0\n");
+        let cfg = RealmConfig::from_profiles(&kdc, Some(&krb5), "R").expect("parse");
+        assert_eq!(cfg.kdc.max_life, Duration::ZERO);
+        assert_eq!(cfg.kdc.max_renewable_life, Duration::ZERO);
+        assert_eq!(cfg.kdc.clockskew, Duration::ZERO);
+        assert_eq!(cfg.admin_max_renewable_life, Duration::ZERO);
     }
 
     #[test]
