@@ -193,6 +193,11 @@ impl CcError {
     }
 }
 
+/// MIT `KRB5_CC_IO`, shared by the ccache backends.
+pub(crate) fn cc_io() -> CcError {
+    CcError::code("KRB5_CC_IO", "Credentials cache I/O operation failed")
+}
+
 bitflags! {
     /// Match flags controlling credential retrieval (MIT KRB5_TC_*).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
