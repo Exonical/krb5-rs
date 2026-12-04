@@ -239,14 +239,14 @@ impl<S: PrincipalStore> Kdc<S> {
         // rd_req looks the key up synchronously: fetch the ticket server's
         // entry first (the ticket names it in the clear).
         let entry = match rasn::der::decode::<ApReq>(ap_bytes) {
-            Ok(ap) => self
-                .measure_store(self.store.lookup(
+            Ok(ap) => {
+                self.lookup(
                     &ap.ticket.sname,
                     &String::from_utf8_lossy(ap.ticket.realm.as_bytes()),
-                ))
-                .await
-                .ok()
-                .flatten(),
+                    "FIND_FAST",
+                )
+                .await?
+            }
             Err(_) => None,
         };
         let rd = auth_ctx
