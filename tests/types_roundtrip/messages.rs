@@ -251,5 +251,13 @@ fn test_cksum_type_keyed_classification() {
         .filter(|&t| CksumType::try_from(t).is_ok_and(CksumType::is_unkeyed))
         .collect();
     assert_eq!(unkeyed, [1, 2, 7, 9, 14]);
+    let profiled: Vec<i32> = (-200..=200)
+        .filter(|&t| CksumType::try_from(t).is_ok_and(CksumType::has_profile))
+        .collect();
+    let computable: Vec<i32> = (-200..=200)
+        .filter(|&t| krb5_rs::crypto::find_cksumtype(t).is_ok())
+        .collect();
+    assert_eq!(profiled, computable);
+    assert_eq!(profiled, [15, 16, 19, 20]);
 }
 

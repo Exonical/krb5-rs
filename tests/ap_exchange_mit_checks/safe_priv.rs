@@ -53,6 +53,19 @@ fn safe_tamper_and_checksum_rules() {
     let e = server.rd_safe(&tampered).unwrap_err();
     assert_eq!(ap_err(e), ApError::InappCksum);
 
+    let mut inapp = Vec::new();
+    for t in (-200..=200).filter(|t| ![15, 16, 19, 20].contains(t)) {
+        let mut safe: KrbSafe = rasn::der::decode(&m1).expect("decode");
+        safe.cksum.cksumtype = t;
+        let tampered = rasn::der::encode(&safe).expect("encode");
+        match ap_err(server.rd_safe(&tampered).unwrap_err()) {
+            ApError::InappCksum => inapp.push(t),
+            ApError::SumTypeNoSupp => {}
+            e => panic!("cksumtype {t}: {e:?}"),
+        }
+    }
+    assert_eq!(inapp, [1, 2, 3, 4, 5, 6, 7, 8, 12, 14]);
+
     let mut safe: KrbSafe = rasn::der::decode(&m1).expect("decode");
     safe.cksum.cksumtype = 9999;
     let tampered = rasn::der::encode(&safe).expect("encode");

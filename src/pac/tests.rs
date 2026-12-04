@@ -340,3 +340,36 @@ fn ticket_pac_returns_none_without_authdata_and_rejects_duplicates() {
     enc.authorization_data = None;
     assert!(ticket_pac(&enc).expect("none").is_none());
 }
+
+#[test]
+fn verify_checksum_classifies_signature_cksumtypes() {
+    let key = key(18, 1);
+    let result = |ty: u32, cksumtype: u32| {
+        let mut sig = cksumtype.to_le_bytes().to_vec();
+        sig.extend_from_slice(&[0; 24]);
+        let mut pac = Pac::new();
+        pac.add_buffer(ty, &sig).expect("add");
+        pac.verify_checksum(ty, &key, &[])
+    };
+    for (cksumtype, want) in [
+        (15, PacError::BadEnctype),
+        (16, PacError::Modified),
+        (19, PacError::BadEnctype),
+        (20, PacError::BadEnctype),
+        (12, PacError::SumtypeNoSupp),
+        (0xFFFF_FF76, PacError::SumtypeNoSupp),
+        (14, PacError::Generic("unkeyed PAC checksum type".into())),
+        (1, PacError::Generic("unkeyed PAC checksum type".into())),
+        (13, PacError::Generic("unkeyed PAC checksum type".into())),
+    ] {
+        assert_eq!(
+            result(PAC_PRIVSVR_CHECKSUM, cksumtype),
+            Err(want),
+            "{cksumtype}"
+        );
+    }
+    assert_eq!(
+        result(PAC_SERVER_CHECKSUM, 14),
+        Err(PacError::SumtypeNoSupp)
+    );
+}
