@@ -1,8 +1,10 @@
 //! KRB-ERROR message type (RFC 4120 §5.9.1).
 
+use chrono::{DateTime, Timelike, Utc};
 use rasn::prelude::*;
 
 use super::basic::PrincipalName;
+use super::enums::{MessageType, PVNO};
 use super::primitives::*;
 
 /// KRB-ERROR (APPLICATION 30) — RFC 4120 §5.9.1.
@@ -35,6 +37,43 @@ pub struct KrbErrorMsg {
     pub e_text: Option<GeneralString>,
     #[rasn(tag(explicit(context, 12)))]
     pub e_data: Option<OctetString>,
+}
+
+impl KrbErrorMsg {
+    /// A KRB-ERROR with the mandatory fields set and every optional one
+    /// (ctime, cusec, crealm, cname, e-text, e-data) absent; fill those in
+    /// with struct-update syntax.
+    pub fn new(
+        error_code: i32,
+        realm: Realm,
+        sname: PrincipalName,
+        stime: KerberosTime,
+        susec: i32,
+    ) -> Self {
+        Self {
+            pvno: PVNO,
+            msg_type: MessageType::KrbError as i32,
+            ctime: None,
+            cusec: None,
+            stime,
+            susec,
+            error_code,
+            crealm: None,
+            cname: None,
+            realm,
+            sname,
+            e_text: None,
+            e_data: None,
+        }
+    }
+
+    /// `stime`/`susec` for an error sent at `now`: whole seconds (RFC 4120
+    /// §5.2.3 forbids fractions, MIT rejects them) and the microseconds.
+    pub fn server_time(now: DateTime<Utc>) -> (KerberosTime, i32) {
+        let stime = now.with_nanosecond(0).unwrap_or(now).fixed_offset();
+        let susec = i32::try_from(now.timestamp_subsec_micros()).unwrap_or(0);
+        (stime, susec)
+    }
 }
 
 /// Standard KDC error codes (RFC 4120 §7.5.9).
@@ -111,4 +150,48 @@ pub mod error_codes {
     pub const KDC_ERR_WRONG_REALM: i32 = 68;
     pub const KRB_AP_ERR_USER_TO_USER_REQUIRED: i32 = 69;
     pub const KDC_ERR_UNKNOWN_CRITICAL_FAST_OPTION: i32 = 93;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_sets_envelope_and_leaves_optionals_absent() {
+        let stime = DateTime::from_timestamp(1_700_000_000, 0)
+            .expect("time")
+            .fixed_offset();
+        let realm = GeneralString::from_bytes(b"EXAMPLE.COM").expect("realm");
+        let sname = PrincipalName::new_srv_inst("krbtgt", "EXAMPLE.COM");
+        let msg = KrbErrorMsg::new(
+            error_codes::KDC_ERR_PREAUTH_FAILED,
+            realm,
+            sname.clone(),
+            stime,
+            7,
+        );
+        assert_eq!(msg.pvno, 5);
+        assert_eq!(msg.msg_type, 30);
+        assert_eq!(msg.stime, stime);
+        assert_eq!(msg.susec, 7);
+        assert_eq!(msg.error_code, 24);
+        assert_eq!(msg.sname, sname);
+        assert!(msg.ctime.is_none() && msg.cusec.is_none());
+        assert!(msg.crealm.is_none() && msg.cname.is_none());
+        assert!(msg.e_text.is_none() && msg.e_data.is_none());
+
+        let der = rasn::der::encode(&msg).expect("encode");
+        let back: KrbErrorMsg = rasn::der::decode(&der).expect("decode");
+        assert_eq!(back.pvno, 5);
+        assert_eq!(back.msg_type, 30);
+    }
+
+    #[test]
+    fn server_time_truncates_to_seconds_and_returns_micros() {
+        let now = DateTime::from_timestamp(1_700_000_000, 123_456_789).expect("time");
+        let (stime, susec) = KrbErrorMsg::server_time(now);
+        assert_eq!(stime.timestamp(), 1_700_000_000);
+        assert_eq!(stime.timestamp_subsec_nanos(), 0);
+        assert_eq!(susec, 123_456);
+    }
 }

@@ -193,21 +193,13 @@ mod tests {
         use rasn::types::GeneralString;
 
         let now = Utc::now().with_timezone(&chrono::FixedOffset::east_opt(0).expect("utc"));
-        let krb_error = KrbErrorMsg {
-            pvno: 5,
-            msg_type: 30,
-            ctime: None,
-            cusec: None,
-            stime: now,
-            susec: 0,
-            error_code: 52,
-            crealm: None,
-            cname: None,
-            realm: GeneralString::from_bytes(b"TEST.REALM").expect("realm"),
-            sname: PrincipalName::new_srv_inst("krbtgt", "TEST.REALM"),
-            e_text: None,
-            e_data: None,
-        };
+        let krb_error = KrbErrorMsg::new(
+            52,
+            GeneralString::from_bytes(b"TEST.REALM").expect("realm"),
+            PrincipalName::new_srv_inst("krbtgt", "TEST.REALM"),
+            now,
+            0,
+        );
         rasn::der::encode(&krb_error).expect("encode KRB-ERROR")
     }
 }

@@ -15,7 +15,7 @@ use crate::protocol::ap::{ApError, AuthContext, AuthContextFlags, KeySource};
 use crate::types::error_codes::*;
 use crate::types::{
     ApReq, Checksum, CksumType, EncryptedData, EncryptionKey, KdcReq, KrbErrorMsg, KrbFastArmor,
-    KrbFastArmoredRep, KrbFastFinished, KrbFastReq, KrbFastResponse, PaData, PaDataType,
+    KrbFastArmoredRep, KrbFastFinished, KrbFastReq, KrbFastResponse, NameType, PaData, PaDataType,
     PaFxFastReply, PaFxFastRequest, PrincipalName, Ticket,
 };
 use crate::Krb5Error;
@@ -26,8 +26,6 @@ const FAST_ARMOR_AP_REQUEST: i32 = 1;
 const FAST_OPTION_HIDE_CLIENT_NAMES: u32 = 0x4000_0000;
 /// MIT `UNSUPPORTED_CRITICAL_FAST_OPTIONS` (kdc_util.h).
 const UNSUPPORTED_CRITICAL_FAST_OPTIONS: u32 = 0xbfff_0000;
-/// KRB5_NT_WELLKNOWN.
-const NT_WELLKNOWN: i32 = 11;
 
 fn unkeyed_fast_req_cksum() -> KdcError {
     KdcError::new(KDC_ERR_POLICY, "Unkeyed checksum used in fast_req")
@@ -170,7 +168,7 @@ pub(crate) fn anonymous_client() -> Result<(String, PrincipalName), KdcError> {
     Ok((
         "WELLKNOWN:ANONYMOUS".to_string(),
         PrincipalName {
-            name_type: NT_WELLKNOWN,
+            name_type: NameType::Wellknown as i32,
             name_string: vec![general_string("WELLKNOWN")?, general_string("ANONYMOUS")?],
         },
     ))
@@ -634,23 +632,15 @@ mod tests {
             fast_options: 0,
             nonce: 99,
         };
-        let inner = KrbErrorMsg {
-            pvno: 5,
-            msg_type: 30,
-            ctime: None,
-            cusec: None,
-            stime: Utc::now().fixed_offset(),
-            susec: 0,
-            error_code: 25,
-            crealm: None,
-            cname: None,
-            realm: general_string(REALM).expect("realm"),
-            sname: krbtgt_name(REALM).expect("sname"),
-            e_text: None,
-            e_data: None,
-        };
+        let inner = KrbErrorMsg::new(
+            25,
+            general_string(REALM).expect("realm"),
+            krbtgt_name(REALM).expect("sname"),
+            Utc::now().fixed_offset(),
+            0,
+        );
         let hint = PaData {
-            padata_type: 133,
+            padata_type: PaDataType::FxCookie as i32,
             padata_value: OctetString::from(b"MIT".to_vec()),
         };
         let der = wrap_error(&state, &inner, vec![hint]).expect("wrap");
