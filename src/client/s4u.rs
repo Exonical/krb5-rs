@@ -13,7 +13,7 @@ use crate::protocol::{
     AsExchange, AsExchangeConfig, Credential, StepResult, TgsExchange, TgsStepResult,
 };
 use crate::transport::KdcTransport;
-use crate::types::{KdcOptions, KerberosFlags, PrincipalName};
+use crate::types::{KdcOptions, KerberosFlags, NameType, PrincipalName};
 use crate::Krb5Error;
 use rasn::types::GeneralString;
 
@@ -21,8 +21,6 @@ use rasn::types::GeneralString;
 const NT_PRINCIPAL: i32 = 1;
 /// `KRB5_NT_X500_PRINCIPAL`.
 const NT_X500_PRINCIPAL: i32 = 6;
-/// `KRB5_NT_ENTERPRISE_PRINCIPAL`.
-const NT_ENTERPRISE: i32 = 10;
 
 impl<T: KdcTransport> KerberosClient<T> {
     pub(super) async fn run_tgs(&self, mut exchange: TgsExchange) -> Result<Credential, Krb5Error> {
@@ -99,7 +97,7 @@ impl<T: KdcTransport> KerberosClient<T> {
         let realm = self
             .s4u_identify_user(&req.srealm, req, subject_cert)
             .await?;
-        if req.client.name_type == NT_ENTERPRISE {
+        if req.client.name_type == NameType::Enterprise as i32 {
             // Post-canonicalization check for enterprise principals.
             let mut m = req.clone();
             m.crealm.clone_from(&realm);
@@ -148,6 +146,8 @@ impl<T: KdcTransport> KerberosClient<T> {
             }
         }
         cred.authdata = req.authdata.clone();
+        // Unlike the other paths, a store failure is an error
+        // (s4u_creds.c:723-727).
         if !options.contains(GcOptions::NO_STORE) {
             Self::store_cred(ccache, &cred, None, false)?;
         }
@@ -162,7 +162,7 @@ impl<T: KdcTransport> KerberosClient<T> {
     ) -> Result<String, Krb5Error> {
         let user = &req.client;
         let have_client = !user.name_string.is_empty();
-        if have_client && user.name_type != NT_ENTERPRISE {
+        if have_client && user.name_type != NameType::Enterprise as i32 {
             let anonymous = req.crealm == "WELLKNOWN:ANONYMOUS"
                 && user.name_string.len() == 2
                 && user.name_string[0].as_bytes() == b"WELLKNOWN"
@@ -288,7 +288,12 @@ impl<T: KdcTransport> KerberosClient<T> {
                     cred.srealm = req.srealm.clone();
                     cred.authdata = req.authdata.clone();
                     if !options.contains(GcOptions::NO_STORE) {
-                        let _ = Self::store_cred(ccache, &cred, req.second_ticket.as_ref(), false);
+                        Self::store_cred_best_effort(
+                            ccache,
+                            &cred,
+                            req.second_ticket.as_ref(),
+                            false,
+                        );
                     }
                     return Ok(cred);
                 }

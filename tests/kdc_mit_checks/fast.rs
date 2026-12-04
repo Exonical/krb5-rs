@@ -407,6 +407,36 @@ async fn as_req_fast_armor_ticket_for_non_krbtgt_service_returns_server_nomatch_
 }
 
 #[tokio::test]
+async fn as_req_fast_armor_ticket_lookup_outage_returns_service_unavailable() {
+    let mut inner = MemoryStore::new();
+    inner
+        .add_random_key(krbtgt(), REALM, 1, &[18, 17], PrincipalAttributes::empty())
+        .expect("krbtgt");
+    inner
+        .add_with_password(
+            user(),
+            REALM,
+            PASSWORD,
+            1,
+            &[18, 17],
+            PrincipalAttributes::REQUIRES_PRE_AUTH,
+        )
+        .expect("user");
+    let store = super::tgs_req::ToggleLookupStore::new(inner, krbtgt());
+    let kdc = Kdc::new(KdcConfig::new(REALM), store.clone());
+    let tgt = get_tgt_from(&kdc).await;
+    store.mark_unavailable();
+
+    let armor = ap_armor(&tgt, true);
+    let err = krb_error(&kdc.handle(&build_fast_as(&armor, FastAs::new(USER))).await);
+    assert_eq!(err.error_code, 29);
+    assert_eq!(
+        err.e_text.as_ref().map(|text| text.as_bytes()),
+        Some(b"FIND_FAST".as_slice())
+    );
+}
+
+#[tokio::test]
 async fn as_req_fast_armor_ap_req_without_subkey_returns_policy() {
     let f = fixture().await;
     let tgt = get_tgt(&f).await;

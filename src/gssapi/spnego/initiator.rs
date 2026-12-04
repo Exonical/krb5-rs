@@ -163,7 +163,8 @@ impl SpnegoInitiator {
                 // Later replies: (!complete && no token) ||
                 // (complete && token) → defective (:728-733).
                 return Err(gss(GssError::DefectiveToken));
-            } else if !self.mech_complete || (self.mic.reqd && self.integ()) {
+            } else if !self.mech_complete || (self.mic.reqd && integ(self.internal_mech.as_deref()))
+            {
                 send_cont = true;
             } else {
                 no_token_send = true;
@@ -200,7 +201,7 @@ impl SpnegoInitiator {
                     mechtok_out = t;
                     if send_cont
                         && mechtok_out.as_deref().unwrap_or(&[]).is_empty()
-                        && !(self.mic.reqd && self.integ())
+                        && !(self.mic.reqd && integ(self.internal_mech.as_deref()))
                     {
                         // :931-935 — even number of token exchanges.
                         send_cont = false;
@@ -216,7 +217,7 @@ impl SpnegoInitiator {
 
         // Step 3: MICs (:1079-1091).
         let mut neg_state = NegState::AcceptIncomplete;
-        if self.mech_complete && self.integ() {
+        if self.mech_complete && integ(self.internal_mech.as_deref()) {
             let mic_in = resp.as_ref().and_then(|r| r.mech_list_mic.clone());
             let send_mechtok = mechtok_out.as_deref().is_some_and(|t| !t.is_empty());
             let ctx = self
@@ -275,21 +276,10 @@ impl SpnegoInitiator {
         })
     }
 
-    /// Whether the context flags carry INTEG — our krb5 mechanism always
-    /// sets it (krb5.rs forces CONF|INTEG), like init_ctx_call_init:893.
-    fn integ(&self) -> bool {
-        self.internal_mech.as_deref() != Some(MECH_NEGOEX)
-    }
-
     /// The NegoEx mechanism SPNEGO established; fails while the exchange
     /// is incomplete or when NegoEx was not negotiated.
     pub fn negoex_mech(self) -> Result<Box<dyn NegoexMech>, Krb5Error> {
-        if !self.opened || self.internal_mech.as_deref() != Some(MECH_NEGOEX) {
-            return Err(gss(GssError::NoContext));
-        }
-        self.negoex
-            .and_then(Negoex::into_mech)
-            .ok_or_else(|| gss(GssError::NoContext))
+        spnego_negoex_mech(self.opened, self.internal_mech.as_deref(), self.negoex)
     }
 
     /// Extract the established context; fails while the SPNEGO exchange

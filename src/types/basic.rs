@@ -283,6 +283,22 @@ pub struct AuthorizationDataElement {
     pub ad_data: OctetString,
 }
 
+impl AuthorizationDataElement {
+    /// The AD_AP_OPTIONS element asserting KERB_AP_OPTIONS_CBT.
+    pub fn cbt_ap_option() -> Self {
+        AuthorizationDataElement {
+            ad_type: super::AD_AP_OPTIONS,
+            ad_data: OctetString::from(super::AP_OPTIONS_CBT.to_le_bytes().to_vec()),
+        }
+    }
+
+    /// Whether this is the element built by [`Self::cbt_ap_option`].
+    pub fn is_cbt_ap_option(&self) -> bool {
+        self.ad_type == super::AD_AP_OPTIONS
+            && self.ad_data.as_ref() == super::AP_OPTIONS_CBT.to_le_bytes()
+    }
+}
+
 /// Transited encoding (RFC 4120 §5.3).
 #[derive(AsnType, Encode, Decode, Debug, Clone)]
 pub struct TransitedEncoding {

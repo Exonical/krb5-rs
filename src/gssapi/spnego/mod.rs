@@ -185,6 +185,29 @@ pub(crate) fn spnego_context<I: IntoKrb5Context>(
     Ok(ctx)
 }
 
+/// Whether the context flags carry INTEG for `internal_mech`: our krb5
+/// mechanism always sets it (krb5.rs forces CONF|INTEG, like
+/// init_ctx_call_init:893); NegoEx mechanisms have no MIC operations.
+pub(crate) fn integ(internal_mech: Option<&[u8]>) -> bool {
+    internal_mech != Some(MECH_NEGOEX)
+}
+
+/// Shared `negoex_mech()` body for [`SpnegoAcceptor`] and
+/// [`SpnegoInitiator`]: fails while the exchange is incomplete or when
+/// NegoEx was not negotiated.
+pub(crate) fn spnego_negoex_mech(
+    opened: bool,
+    internal_mech: Option<&[u8]>,
+    negoex: Option<Negoex>,
+) -> Result<Box<dyn NegoexMech>, Krb5Error> {
+    if !opened || internal_mech != Some(MECH_NEGOEX) {
+        return Err(gss(GssError::NoContext));
+    }
+    negoex
+        .and_then(Negoex::into_mech)
+        .ok_or_else(|| gss(GssError::NoContext))
+}
+
 impl IntoKrb5Context for Krb5Acceptor {
     fn into_context(self) -> Result<Krb5Context, Krb5Error> {
         self.context()

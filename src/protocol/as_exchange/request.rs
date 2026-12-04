@@ -2,12 +2,7 @@
 
 use super::*;
 
-/// `KRB5_PADATA_S4U_X509_USER`.
-const PA_S4U_X509_USER: i32 = 130;
-use crate::types::is_anonymous_name;
-
-/// `KRB5_NT_WELLKNOWN`.
-const NT_WELLKNOWN: i32 = 11;
+use crate::types::{is_anonymous_name, NameType};
 
 impl AsExchange {
     /// Build an AS-REQ message. Returns (DER bytes, request body for validation).
@@ -29,7 +24,7 @@ impl AsExchange {
         self.nonce = rand::random::<u32>() & 0x7FFF_FFFF;
 
         let realm = GeneralString::from_bytes(self.config.realm.as_bytes())
-            .map_err(|_| Krb5Error::ReplyValidation("invalid realm string"))?;
+            .map_err(|_| Krb5Error::InvalidRequest("invalid realm string"))?;
 
         // Build server principal: krbtgt/REALM
         let sname = self
@@ -43,12 +38,12 @@ impl AsExchange {
         // lifetimes count from there.
         let now = now_kerberos()
             .checked_add_signed(chrono::Duration::seconds(i64::from(self.config.start_time)))
-            .ok_or(Krb5Error::ReplyValidation("start time overflow"))?;
+            .ok_or(Krb5Error::InvalidRequest("start time overflow"))?;
         let till_dur = chrono::Duration::seconds(duration_secs_i64(self.config.tkt_lifetime));
         let till = match now.checked_add_signed(till_dur) {
             Some(t) => t,
             None => {
-                return Err(Krb5Error::ReplyValidation(
+                return Err(Krb5Error::InvalidRequest(
                     "ticket lifetime overflow when computing till",
                 ))
             }
@@ -60,7 +55,7 @@ impl AsExchange {
             match now.checked_add_signed(rtime_dur) {
                 Some(t) => Some(t),
                 None => {
-                    return Err(Krb5Error::ReplyValidation(
+                    return Err(Krb5Error::InvalidRequest(
                         "renewable lifetime overflow when computing rtime",
                     ))
                 }
@@ -74,7 +69,7 @@ impl AsExchange {
         let anonymous = is_anonymous_name(&self.config.client);
         let mut cname = self.config.client.clone();
         if anonymous {
-            cname.name_type = NT_WELLKNOWN;
+            cname.name_type = NameType::Wellknown as i32;
         }
         let req_body = KdcReqBody {
             kdc_options: {
@@ -138,7 +133,7 @@ impl AsExchange {
 
         if let Some(cert) = &self.config.subject_cert {
             padata.push(PaData {
-                padata_type: PA_S4U_X509_USER,
+                padata_type: PaDataType::S4uX509User as i32,
                 padata_value: cert.clone().into(),
             });
         }

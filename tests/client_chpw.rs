@@ -4,8 +4,6 @@
 //! (vfy_increds.c) against an in-process KDC.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,32 +28,15 @@ use krb5_rs::protocol::{AsExchange, AsExchangeConfig, Credential, StepResult};
 use krb5_rs::transport::KdcTransport;
 use krb5_rs::types::PrincipalName;
 use krb5_rs::Krb5Error;
+use tempfile::TempDir;
 
 const REALM: &str = "CHPW.REALM";
 
-struct TmpDir(PathBuf);
-
-impl TmpDir {
-    fn new() -> Self {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "krb5rs_chpw_{}_{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("tmp dir");
-        Self(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TmpDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn temp_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("krb5rs_chpw_")
+        .tempdir()
+        .expect("temp dir")
 }
 
 fn keysalts() -> Vec<(i32, SaltType)> {
@@ -67,16 +48,16 @@ fn name(s: &str) -> PrincipalName {
 }
 
 struct Realm {
-    dir: TmpDir,
+    dir: TempDir,
     store: Arc<FileStore>,
     kdc: Arc<Kdc<Arc<FileStore>>>,
 }
 
 fn realm() -> Realm {
-    let dir = TmpDir::new();
+    let dir = temp_dir();
     let master = master_key_from_password(REALM, "master-password", 18).expect("master");
     let store =
-        Arc::new(FileStore::create(&dir.path("principal"), REALM, &master).expect("create"));
+        Arc::new(FileStore::create(&dir.path().join("principal"), REALM, &master).expect("create"));
     let admin = Admin::new(&store, keysalts());
     let none = PrincipalOptions::default();
     admin
@@ -94,7 +75,12 @@ fn realm() -> Realm {
         .add_principal(&changepw_principal(), REALM, None, &changepw)
         .expect("changepw");
     admin
-        .ktadd(&changepw_principal(), REALM, &dir.path("changepw.kt"), true)
+        .ktadd(
+            &changepw_principal(),
+            REALM,
+            &dir.path().join("changepw.kt"),
+            true,
+        )
         .expect("ktadd");
     let kdc = Arc::new(Kdc::new(KdcConfig::new(REALM), Arc::clone(&store)));
     Realm { dir, store, kdc }
@@ -125,7 +111,7 @@ impl Realm {
 
     fn service_args(&self) -> (FileKeytab, Arc<ReplayCache>) {
         (
-            FileKeytab::new(self.dir.path("changepw.kt")),
+            FileKeytab::new(self.dir.path().join("changepw.kt")),
             Arc::new(ReplayCache::default()),
         )
     }
@@ -320,7 +306,7 @@ async fn verify_init_creds_uses_host_keys_like_mit() {
     admin
         .add_principal(&host, REALM, None, &PrincipalOptions::default())
         .expect("host");
-    let kt_path = r.dir.path("host.kt");
+    let kt_path = r.dir.path().join("host.kt");
     admin.ktadd(&host, REALM, &kt_path, true).expect("ktadd");
     let kt = FileKeytab::new(&kt_path);
     let client = KerberosClient::new(REALM, InProcess(Arc::clone(&r.kdc)));
@@ -363,7 +349,7 @@ async fn verify_init_creds_uses_host_keys_like_mit() {
         .expect("verify with MEMORY default keytab");
 
     // A keytab whose key no longer matches the KDC's fails.
-    let stale = r.dir.path("stale.kt");
+    let stale = r.dir.path().join("stale.kt");
     std::fs::copy(&kt_path, &stale).expect("copy");
     admin.ktadd(&host, REALM, &kt_path, true).expect("rekey");
     let stale_kt = FileKeytab::new(&stale);
@@ -381,7 +367,7 @@ async fn verify_init_creds_without_keys_succeeds_unless_nofail() {
     let r = realm();
     let client = KerberosClient::new(REALM, InProcess(Arc::clone(&r.kdc)));
     let tgt = r.as_req("alice", "old-pw", None).await;
-    let missing = FileKeytab::new(r.dir.path("missing.kt"));
+    let missing = FileKeytab::new(r.dir.path().join("missing.kt"));
     let opts = VerifyInitCredsOptions::default();
     client
         .verify_init_creds(&tgt, None, Some(&missing), None, &opts)

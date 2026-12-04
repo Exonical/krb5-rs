@@ -599,27 +599,8 @@ impl TrustStore {
     /// Load a `FILE:` or `DIR:` anchors/pool specification, adding
     /// certificates (and CRLs) found there.
     pub fn load(&mut self, spec: &str, into_anchors: bool) -> Result<(), String> {
-        let (kind, path) = spec
-            .split_once(':')
-            .ok_or_else(|| format!("unsupported identity specification {spec:?}"))?;
-        let mut files = Vec::new();
-        match kind {
-            "FILE" => files.push(std::path::PathBuf::from(path)),
-            "DIR" => {
-                for entry in std::fs::read_dir(path).map_err(|e| format!("{path}: {e}"))? {
-                    let p = entry.map_err(|e| e.to_string())?.path();
-                    if p.is_file() {
-                        files.push(p);
-                    }
-                }
-            }
-            "PKCS11" | "PKCS12" | "ENV" => {
-                return Err(format!("{kind} identities are not supported"));
-            }
-            _ => return Err(format!("unsupported identity specification {spec:?}")),
-        }
-        for f in files {
-            let text = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        for f in spec_files(spec, "identity", &["PKCS11", "PKCS12", "ENV"])? {
+            let text = read_spec_file(&f)?;
             let certs = Cert::all_from_pem(&text)?;
             if into_anchors {
                 self.anchors.extend(certs);
@@ -633,28 +614,45 @@ impl TrustStore {
 
     /// Load CRLs from a `FILE:`/`DIR:` pkinit_revoke specification.
     pub fn load_crls(&mut self, spec: &str) -> Result<(), String> {
-        let (kind, path) = spec
-            .split_once(':')
-            .ok_or_else(|| format!("unsupported revoke specification {spec:?}"))?;
-        let mut files = Vec::new();
-        match kind {
-            "FILE" => files.push(std::path::PathBuf::from(path)),
-            "DIR" => {
-                for entry in std::fs::read_dir(path).map_err(|e| format!("{path}: {e}"))? {
-                    let p = entry.map_err(|e| e.to_string())?.path();
-                    if p.is_file() {
-                        files.push(p);
-                    }
-                }
-            }
-            _ => return Err(format!("unsupported revoke specification {spec:?}")),
-        }
-        for f in files {
-            let text = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-            self.crls.extend(Crl::all_from_pem(&text)?);
+        for f in spec_files(spec, "revoke", &[])? {
+            self.crls.extend(Crl::all_from_pem(&read_spec_file(&f)?)?);
         }
         Ok(())
     }
+}
+
+/// Files named by a `FILE:path` or `DIR:path` specification (a directory
+/// contributes its regular files). Kinds in `extra_unsupported` get a
+/// "not supported" error; any other kind is an unsupported `what`
+/// specification.
+fn spec_files(
+    spec: &str,
+    what: &str,
+    extra_unsupported: &[&str],
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let unsupported = || format!("unsupported {what} specification {spec:?}");
+    let (kind, path) = spec.split_once(':').ok_or_else(unsupported)?;
+    match kind {
+        "FILE" => Ok(vec![std::path::PathBuf::from(path)]),
+        "DIR" => {
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(path).map_err(|e| format!("{path}: {e}"))? {
+                let p = entry.map_err(|e| e.to_string())?.path();
+                if p.is_file() {
+                    files.push(p);
+                }
+            }
+            Ok(files)
+        }
+        _ if extra_unsupported.contains(&kind) => {
+            Err(format!("{kind} identities are not supported"))
+        }
+        _ => Err(unsupported()),
+    }
+}
+
+fn read_spec_file(f: &std::path::Path) -> Result<String, String> {
+    std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))
 }
 
 /// Why path validation failed, with the MIT error each maps to

@@ -424,3 +424,14 @@ fn test_exchange_pkinit_configured_identity() {
     assert_eq!(id.map(|i| i.name.as_str()), Some(b.as_str()));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn test_unencodable_realm_is_invalid_request() {
+    let config = AsExchangeConfig::new(PrincipalName::new_principal("testuser"), "EXAMPLE\u{80}");
+    let mut exchange = AsExchange::new(config, "password");
+    let result = exchange.step(&[]);
+    assert!(matches!(
+        result,
+        Err(Krb5Error::InvalidRequest("invalid realm string"))
+    ));
+}

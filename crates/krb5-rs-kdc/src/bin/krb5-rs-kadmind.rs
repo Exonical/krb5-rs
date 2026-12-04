@@ -23,7 +23,7 @@ use krb5_rs::kdc::kdb::kprop::ReplayCache;
 use krb5_rs::kdc::kdb::master::encrypt_key;
 use krb5_rs::kdc::kdb::mit::mkey::entry_mkvno;
 use krb5_rs::kdc::kdb::mit::ulog::{Last, Ulog, UpdateStatus, XdrReader, XdrWriter};
-use krb5_rs::kdc::kdb::mit::{parse_name_with_default, MitEntry};
+use krb5_rs::kdc::kdb::mit::{parse_name_with_default, MitEntry, TL_ALIAS_TARGET};
 use krb5_rs::kdc::kdb::mit::{
     set_key_change, set_mod_princ, set_string_attr, KeyData as MitKeyData, TlData,
 };
@@ -958,7 +958,10 @@ fn setkey_data(keys: kadm5::SetKeys) -> Result<Vec<kadm5::KeyData>, u32> {
         salt: Vec::new(),
     };
     match keys {
-        kadm5::SetKeys::V1(blocks) => Ok(blocks.into_iter().map(|b| block(b, 0)).collect()),
+        kadm5::SetKeys::V1(blocks) => Ok(blocks
+            .into_iter()
+            .map(|b| block(b, SALTTYPE_NORMAL))
+            .collect()),
         kadm5::SetKeys::V3(ks, blocks) => {
             if ks.len() != blocks.len() || ks.iter().zip(&blocks).any(|(t, b)| t.0 != b.enctype) {
                 return Err(code::SETKEY3_ETYPE_MISMATCH);
@@ -976,9 +979,6 @@ fn setkey_data(keys: kadm5::SetKeys) -> Result<Vec<kadm5::KeyData>, u32> {
     }
 }
 
-/// `KRB5_TL_ALIAS_TARGET` (`kdb.h`).
-const ALIAS_TARGET: u16 = 0x000c;
-
 /// `KRB5_KDB_ALIAS_UNSUPPORTED` (`kdb5_err.et`), which MIT's kadmind returns
 /// for renaming an alias (`krb5_db_rename_principal`, `kdb5.c:1077-1083`).
 const KDB_ALIAS_UNSUPPORTED: u32 = 2_514_958_848 + 46;
@@ -991,20 +991,30 @@ fn tl_bytes(e: &MitEntry, kind: u16) -> Option<&[u8]> {
         .map(|t| t.data.as_slice())
 }
 
+/// MIT `KRB5_KDB_SALTTYPE_*` key-data salt types (`kdb.h`).
+const SALTTYPE_NORMAL: i16 = 0;
+const SALTTYPE_NOREALM: i16 = 2;
+const SALTTYPE_ONLYREALM: i16 = 3;
+const SALTTYPE_SPECIAL: i16 = 4;
+
 /// `krb5_dbe_specialize_salt` (`lib/kdb/kdb5.c:2391-2421`): store every
 /// salt explicitly so it survives the rename.
 fn specialize_salt(e: &mut MitEntry) {
     use krb5_rs::crypto::SaltType;
     for k in &mut e.key_data {
-        let (stype, contents) = k.fields.get(1).cloned().unwrap_or((0, Vec::new()));
+        let (stype, contents) = k
+            .fields
+            .get(1)
+            .cloned()
+            .unwrap_or((SALTTYPE_NORMAL, Vec::new()));
         let salt = match (k.ver, stype) {
-            (1, _) | (_, 0) => salt_bytes(&e.principal, &e.realm, SaltType::Normal),
-            (_, 2) => salt_bytes(&e.principal, &e.realm, SaltType::NoRealm),
-            (_, 3) => e.realm.as_bytes().to_vec(),
+            (1, _) | (_, SALTTYPE_NORMAL) => salt_bytes(&e.principal, &e.realm, SaltType::Normal),
+            (_, SALTTYPE_NOREALM) => salt_bytes(&e.principal, &e.realm, SaltType::NoRealm),
+            (_, SALTTYPE_ONLYREALM) => e.realm.as_bytes().to_vec(),
             _ => contents,
         };
         k.fields.truncate(1);
-        k.fields.push((4, salt));
+        k.fields.push((SALTTYPE_SPECIAL, salt));
         k.ver = 2;
     }
 }
@@ -1116,10 +1126,10 @@ fn check_policy(rec: &kadm5::PolicyEnt, mask: i32, max_life: Option<i32>) -> Res
 /// generates keys for.
 fn ks_salt(t: i32) -> Option<krb5_rs::crypto::SaltType> {
     use krb5_rs::crypto::SaltType as S;
-    match t {
-        0 => Some(S::Normal),
-        2 => Some(S::NoRealm),
-        3 => Some(S::OnlyRealm),
+    match i16::try_from(t).ok()? {
+        SALTTYPE_NORMAL => Some(S::Normal),
+        SALTTYPE_NOREALM => Some(S::NoRealm),
+        SALTTYPE_ONLYREALM => Some(S::OnlyRealm),
         _ => None,
     }
 }
@@ -1544,7 +1554,11 @@ impl Kadm5 {
                                 enctype: k.key.keytype,
                                 contents: k.key.key_bytes().to_vec(),
                             },
-                            salt_type: if k.salt.is_some() { 4 } else { 0 },
+                            salt_type: if k.salt.is_some() {
+                                SALTTYPE_SPECIAL
+                            } else {
+                                SALTTYPE_NORMAL
+                            },
                             salt: k.salt.unwrap_or_default(),
                         })
                         .collect(),
@@ -1593,7 +1607,7 @@ impl Kadm5 {
                 let res = hooks.rename(Stage::Precommit, &starget, &dtarget);
                 let res = res.and_then(|()| {
                     self.store.rename_raw(&sname, &srealm, |mut e, _| {
-                        if tl_bytes(&e, ALIAS_TARGET).is_some() {
+                        if tl_bytes(&e, TL_ALIAS_TARGET).is_some() {
                             return Err(StoreError::rejected(ALIAS_UNSUPPORTED));
                         }
                         specialize_salt(&mut e);
@@ -1657,7 +1671,7 @@ impl Kadm5 {
                 last_failed: 0,
                 fail_auth_count: 0,
                 tl_data: vec![TlData {
-                    kind: ALIAS_TARGET,
+                    kind: TL_ALIAS_TARGET,
                     data,
                 }],
                 key_data: Vec::new(),
@@ -2770,8 +2784,6 @@ fn spawn_rpc<P: Program>(
     }
 }
 
-/// Bind every address; a failed `[::]` after another socket is only
-/// logged (dual-stack hosts), anything else is fatal.
 /// Open the realm's KDB (`kdb_init` with the stashed master key).
 async fn open_db(cfg: &RealmConfig, realm: &str, db_args: &[String], master: EncryptionKey) -> Db {
     #[cfg_attr(not(feature = "cockroach"), allow(unused_variables))]
@@ -2870,8 +2882,8 @@ static LOCAL_ADDR: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
 ));
 
 /// A kadm5 call run in-process, from procedure and XDR arguments to the
-/// XDR results.
-pub(crate) type LocalCall = Box<dyn FnMut(u32, &[u8]) -> Result<Vec<u8>, String>>;
+/// XDR results, or the RPC `accept_stat` that rejected the call.
+pub(crate) type LocalCall = Box<dyn FnMut(u32, &[u8]) -> Result<Vec<u8>, AcceptStat>>;
 
 /// `kadm5_init` in `kadmin.local` (server_init.c): open `realm`'s KDB
 /// with the stashed master key, or the key from `master_password`, and run
@@ -2959,12 +2971,12 @@ pub(crate) fn local_call(
             initial: true,
             from: &LOCAL_ADDR,
         };
-        kadm5
-            .handle(&caller, proc_, args)
-            .map_err(|_| "RPC error".to_string())
+        kadm5.handle(&caller, proc_, args)
     }))
 }
 
+/// Bind every address; a failed `[::]` after another socket is only
+/// logged (dual-stack hosts), anything else is fatal.
 async fn bind_tcp(addrs: Vec<SocketAddr>, out: &mut Vec<TcpListener>) {
     for addr in addrs {
         match TcpListener::bind(addr).await {
@@ -2977,6 +2989,7 @@ async fn bind_tcp(addrs: Vec<SocketAddr>, out: &mut Vec<TcpListener>) {
     }
 }
 
+/// [`bind_tcp`] for UDP sockets.
 async fn bind_udp(addrs: Vec<SocketAddr>, out: &mut Vec<UdpSocket>) {
     for addr in addrs {
         match UdpSocket::bind(addr).await {

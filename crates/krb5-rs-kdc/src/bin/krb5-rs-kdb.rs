@@ -15,7 +15,12 @@
 mod modules;
 
 #[cfg(feature = "kldap")]
-#[allow(dead_code)]
+// `allow`, not `expect`: krb5-rs-kdb5-ldap-util includes this file and uses
+// all of `ldap_util`, so the expectation would be unfulfilled there.
+#[allow(
+    dead_code,
+    reason = "only krb5-rs-kdb5-ldap-util calls ldap_util; this binary builds it for its tests"
+)]
 #[path = "kdb/ldap_util.rs"]
 pub(crate) mod ldap_util;
 
@@ -64,12 +69,12 @@ fn print_usage() {
 
 fn usage() -> ! {
     print_usage();
-    std::process::exit(1);
+    exit(1);
 }
 
 fn help() -> ! {
     print_usage();
-    std::process::exit(0);
+    exit(0);
 }
 
 /// `kdb5_util`'s `exit_status`: bumped when a step fails but the command
@@ -89,6 +94,15 @@ fn admin_modules() -> std::sync::MutexGuard<'static, Option<AdminModules>> {
 
 /// The principal commands, which run the kadm5 modules.
 const KADM5_COMMANDS: [&str; 4] = ["addprinc", "delprinc", "cpw", "modprinc"];
+
+/// Every exit goes through here: kadm5_destroy closes the modules (their
+/// `close` and `fini`) before the process exits, also on an error exit
+/// while a command still holds them.
+fn exit(code: i32) -> ! {
+    drop(admin_modules().take());
+    modules::close_all();
+    std::process::exit(code);
+}
 
 fn exit_status() -> i32 {
     EXIT_STATUS.load(Ordering::Relaxed)
@@ -144,7 +158,7 @@ fn com_err(msg: impl std::fmt::Display) {
 
 fn fail(msg: impl std::fmt::Display) -> ! {
     com_err(msg);
-    std::process::exit(exit_status() + 1);
+    exit(exit_status() + 1);
 }
 
 fn ok<T, E: std::fmt::Display>(r: Result<T, E>) -> T {
@@ -232,8 +246,7 @@ fn master_key(
     realm: &str,
     master_password_file: Option<&str>,
 ) -> krb5_rs::types::EncryptionKey {
-    fetch_master(cfg, realm, master_password_file)
-        .unwrap_or_else(|| std::process::exit(exit_status()))
+    fetch_master(cfg, realm, master_password_file).unwrap_or_else(|| exit(exit_status()))
 }
 
 fn fetch_master(
@@ -501,9 +514,7 @@ fn principal_options(args: Vec<String>, randkey: &mut bool) -> (PrincipalOptions
 
 fn main() {
     run();
-    // kadm5_destroy: close the modules (their `fini`) before exiting.
-    drop(admin_modules().take());
-    std::process::exit(exit_status());
+    exit(exit_status());
 }
 
 fn run() {
@@ -754,7 +765,7 @@ fn run() {
                             }
                         }
                         None if convert => None,
-                        None => std::process::exit(exit_status()),
+                        None => exit(exit_status()),
                     };
                     let store = match opened {
                         Some(store) => store,
@@ -982,7 +993,7 @@ fn keyboard_master<T>(
     ));
     open(&key).unwrap_or_else(|e| {
         com_err(format!("{} while verifying master key", e.message()));
-        std::process::exit(1)
+        exit(1)
     })
 }
 
@@ -1001,7 +1012,7 @@ fn new_master_key(
         let again = read_password("Re-enter KDC database master key to verify", context);
         if password != again {
             com_err(format!("Password mismatch while {context}"));
-            std::process::exit(1);
+            exit(1);
         }
         return ok(master_key_from_password_named(
             realm,
@@ -1020,7 +1031,7 @@ fn new_master_key(
         com_err(format!(
             "Can not fetch master key (error: {reason}). while reading new master key"
         ));
-        std::process::exit(1)
+        exit(1)
     })
 }
 
@@ -1126,7 +1137,7 @@ fn load_command(
             if !message.is_empty() {
                 com_err(message);
             }
-            std::process::exit(1)
+            exit(1)
         });
         iprop_header = Some(header);
         let version = header.policy_version();
@@ -2007,6 +2018,15 @@ fn run_admin<S: AdminStore>(admin: &Blocking<S>, cmd: &str, args: Vec<String>, r
     }
 }
 
+/// Parse a `replication` duration flag (`--older-than`, `--timeout`,
+/// `--live-within`). Unlike [`parse_lifetime`], zero is not "no limit"
+/// here: it is `Duration::ZERO`, so `prune --older-than 0` prunes the whole
+/// log up to now and `wait-applied --timeout 0` does not wait.
+#[cfg(feature = "cockroach")]
+fn replication_duration(s: &str) -> std::time::Duration {
+    ok(parse_lifetime(s)).unwrap_or(std::time::Duration::ZERO)
+}
+
 /// Commands against CockroachDB (`db_library = krb5-rs-cockroach`): the
 /// kadmin commands, plus `create`, `stash`, `database migrate` and
 /// `replication status|prune|wait-applied`.
@@ -2247,7 +2267,7 @@ fn cockroach_command(
                 }
                 "prune" => {
                     let older = flag(&mut args, "--older-than").unwrap_or_else(|| usage());
-                    let d = ok(parse_lifetime(&older)).unwrap_or_default();
+                    let d = replication_duration(&older);
                     let (cutoff, deleted) = ok(rt.block_on(store.prune(d)));
                     println!("Pruned {deleted} log rows; pruned_before is now {cutoff}.");
                 }
@@ -2258,14 +2278,12 @@ fn cockroach_command(
                         .unwrap_or_else(|e| fail(e));
                     let timeout = flag(&mut args, "--timeout")
                         .map_or(std::time::Duration::from_secs(30), |t| {
-                            ok(parse_lifetime(&t)).unwrap_or_default()
+                            replication_duration(&t)
                         });
                     let live_within_arg = flag(&mut args, "--live-within");
                     let live_within = live_within_arg
                         .as_deref()
-                        .map_or(std::time::Duration::from_secs(2 * 60), |d| {
-                            ok(parse_lifetime(d)).unwrap_or_default()
-                        });
+                        .map_or(std::time::Duration::from_secs(2 * 60), replication_duration);
                     let live_within_text = live_within_arg.as_deref().unwrap_or("2m");
                     let out = ok(rt.block_on(store.wait_applied(since, timeout, live_within)));
                     println!(
@@ -2273,7 +2291,7 @@ fn cockroach_command(
                         out.applied, out.total, out.stale, live_within_text
                     );
                     if !out.complete() {
-                        std::process::exit(1);
+                        exit(1);
                     }
                 }
                 _ => usage(),
@@ -2367,7 +2385,7 @@ fn kldap_command(
                 cfg.master_key_type,
                 |convert| {
                     let key = fetch_master(cfg, realm, master_password_file)
-                        .unwrap_or_else(|| std::process::exit(exit_status()));
+                        .unwrap_or_else(|| exit(exit_status()));
                     let store =
                         rt.block_on(LdapStore::open(cfg, db_args, ServerType::Admin, &key))?;
                     let entries = rt.block_on(store.dump_entries())?;
@@ -2825,7 +2843,7 @@ fn mkey_command<S: MkeyStore>(
                 ))
             {
                 println!("OK, doing nothing.");
-                std::process::exit(1);
+                exit(1);
             }
             if verbose {
                 if dry_run {
@@ -2901,7 +2919,7 @@ fn mkey_command<S: MkeyStore>(
                 if !confirm(&format!(
                     "Will purge all unused master keys stored in the '{fullname}' principal, are you sure?"
                 )) {
-                    std::process::exit(1);
+                    exit(1);
                 }
                 println!("OK, purging unused master keys from '{fullname}'...");
             }

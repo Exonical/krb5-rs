@@ -22,6 +22,10 @@ use krb5_rs::types::*;
 use krb5_rs::Krb5Error;
 use rasn::types::{GeneralString, OctetString};
 
+#[path = "../common/mod.rs"]
+mod common;
+use common::krb_error::kdc_code;
+
 mod as_req;
 mod authind;
 mod errors;
@@ -287,14 +291,6 @@ async fn run_tgs<S: PrincipalStore>(
         }
     };
     Run { result, replies }
-}
-
-/// KDC error code carried by a client-side error.
-fn kdc_code(e: &Krb5Error) -> i32 {
-    match e {
-        Krb5Error::KdcError(m) => m.error_code,
-        other => panic!("expected KDC error, got {other:?}"),
-    }
 }
 
 fn krb_error(reply: &[u8]) -> KrbErrorMsg {

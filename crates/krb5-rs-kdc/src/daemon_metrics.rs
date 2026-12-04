@@ -547,6 +547,7 @@ mod tests {
             gate_rejected: false,
             store_time: Duration::ZERO,
             lookaside: None,
+            error_detail: None,
         });
 
         assert_eq!(metrics.local_db_errors.get(), 1);
@@ -568,6 +569,7 @@ mod tests {
             gate_rejected: false,
             store_time: Duration::ZERO,
             lookaside: None,
+            error_detail: None,
         });
         assert_eq!(
             metrics.local_db_errors.get(),
@@ -596,6 +598,7 @@ mod tests {
             gate_rejected: true,
             store_time: Duration::ZERO,
             lookaside: None,
+            error_detail: None,
         });
 
         assert_eq!(

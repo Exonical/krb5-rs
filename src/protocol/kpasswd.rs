@@ -140,23 +140,16 @@ fn clear_result(ctx: &mut AuthContext, packet: &[u8]) -> Result<(Vec<u8>, bool),
 
 /// MIT returns `KRB5KDC_ERR_BAD_PVNO` for an unknown reply version.
 fn bad_pvno() -> KrbErrorMsg {
-    KrbErrorMsg {
-        pvno: 5,
-        msg_type: 30,
-        ctime: None,
-        cusec: None,
-        stime: chrono::DateTime::from_timestamp(0, 0)
-            .unwrap_or_default()
-            .fixed_offset(),
-        susec: 0,
-        error_code: crate::types::error_codes::KDC_ERR_BAD_PVNO,
-        crealm: None,
-        cname: None,
-        realm: Default::default(),
-        sname: PrincipalName::new_principal(""),
-        e_text: None,
-        e_data: None,
-    }
+    let epoch = chrono::DateTime::from_timestamp(0, 0)
+        .unwrap_or_default()
+        .fixed_offset();
+    KrbErrorMsg::new(
+        crate::types::error_codes::KDC_ERR_BAD_PVNO,
+        Default::default(),
+        PrincipalName::new_principal(""),
+        epoch,
+        0,
+    )
 }
 
 /// `krb5int_rd_chpw_rep` (chpw.c:182-230): the result code and the

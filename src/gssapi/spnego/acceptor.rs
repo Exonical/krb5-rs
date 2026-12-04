@@ -182,7 +182,7 @@ impl SpnegoAcceptor {
                     AcceptStep::Complete { token } => {
                         self.mech_complete = true;
                         mechtok_out = token;
-                        if !self.mic.reqd || !self.integ() {
+                        if !self.mic.reqd || !integ(self.internal_mech.as_deref()) {
                             neg_state = NegState::AcceptCompleted;
                         }
                     }
@@ -196,7 +196,7 @@ impl SpnegoAcceptor {
         // Step 3: MICs (:1673-1681).
         let mut mic_out: Option<Vec<u8>> = None;
         let mut no_token_send = false;
-        if self.mech_complete && self.integ() {
+        if self.mech_complete && integ(self.internal_mech.as_deref()) {
             let send_mechtok = mechtok_out.as_deref().is_some_and(|t| !t.is_empty());
             let ctx = self
                 .inner
@@ -263,21 +263,10 @@ impl SpnegoAcceptor {
         })
     }
 
-    /// Whether the context flags carry INTEG — our krb5 mechanism always
-    /// sets it.
-    fn integ(&self) -> bool {
-        self.internal_mech.as_deref() != Some(MECH_NEGOEX)
-    }
-
     /// The NegoEx mechanism SPNEGO established; fails while the exchange
     /// is incomplete or when NegoEx was not negotiated.
     pub fn negoex_mech(self) -> Result<Box<dyn NegoexMech>, Krb5Error> {
-        if !self.opened || self.internal_mech.as_deref() != Some(MECH_NEGOEX) {
-            return Err(gss(GssError::NoContext));
-        }
-        self.negoex
-            .and_then(Negoex::into_mech)
-            .ok_or_else(|| gss(GssError::NoContext))
+        spnego_negoex_mech(self.opened, self.internal_mech.as_deref(), self.negoex)
     }
 
     /// Extract the established context; fails while the SPNEGO exchange

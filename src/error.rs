@@ -18,6 +18,10 @@ pub enum Krb5Error {
     #[error("reply validation failed: {0}")]
     ReplyValidation(&'static str),
 
+    /// AS-REQ/TGS-REQ could not be built from the local configuration.
+    #[error("invalid request: {0}")]
+    InvalidRequest(&'static str),
+
     /// Decryption failed (wrong password or key).
     #[error("decryption failed")]
     DecryptionFailed,
@@ -125,5 +129,32 @@ impl Krb5Error {
     /// Create a KDC error from a KRB-ERROR message.
     pub fn from_error_msg(msg: KrbErrorMsg) -> Self {
         Self::KdcError(Box::new(msg))
+    }
+}
+
+impl From<crate::crypto::CryptoError> for Krb5Error {
+    fn from(e: crate::crypto::CryptoError) -> Self {
+        match e {
+            crate::crypto::CryptoError::UnsupportedEtype(etype) => Self::UnsupportedEtype(etype),
+            e => Self::Crypto(e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::CryptoError;
+
+    #[test]
+    fn crypto_error_conversion() {
+        assert!(matches!(
+            Krb5Error::from(CryptoError::UnsupportedEtype(23)),
+            Krb5Error::UnsupportedEtype(23)
+        ));
+        assert!(matches!(
+            Krb5Error::from(CryptoError::IntegrityFailure),
+            Krb5Error::Crypto(m) if m == "integrity check failed"
+        ));
     }
 }

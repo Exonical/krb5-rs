@@ -16,6 +16,7 @@ tokio = { version = "1.53.2", features = ["sync", "time", "rt", "macros"] }
 turso = { version = "=0.8.4", default-features = false, features = ["pure-rust-crypto"] }
 
 [dev-dependencies]
+tempfile = "3.27"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support", "async_tokio"] }
 tokio = { version = "1.53.2", features = ["rt-multi-thread"] }
 

@@ -771,6 +771,8 @@ fn pwqual_and_kadm5_hook_modules_like_mit() {
         );
         assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
         assert!(text.contains(msg), "{args:?}: {text}");
+        // The error exit still closes the modules.
+        assert!(text.contains("fini\n"), "{args:?}: {text}");
     };
     env.ok(&["addprinc", "p2"], "birds\nbirds\n");
     refused(

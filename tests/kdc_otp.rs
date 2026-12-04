@@ -93,18 +93,12 @@ async fn unix_server(dir: &std::path::Path, log: Log) -> String {
     path.to_string_lossy().into_owned()
 }
 
-struct TempDir(std::path::PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 struct World {
     kdc: Kdc<MemoryStore>,
     log: Log,
-    _dir: TempDir,
+    /// e-text of every KRB-ERROR the KDC sent.
+    statuses: Mutex<Vec<String>>,
+    _dir: tempfile::TempDir,
 }
 
 /// The KDC with a `udp` token type (indicator `typeind`) and a `DEFAULT`
@@ -112,12 +106,12 @@ struct World {
 /// `host/strong` requires the indicators in `require`.
 async fn world(otp: &str, require: Option<&str>) -> World {
     let log: Log = Arc::default();
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = TempDir(std::env::temp_dir().join(format!("kdc-otp-{}-{n}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("kdc-otp-")
+        .tempdir()
+        .unwrap();
     let udp = udp_server(log.clone()).await;
-    let unix = unix_server(&dir.0, log.clone()).await;
+    let unix = unix_server(dir.path(), log.clone()).await;
     let mut store = MemoryStore::new();
     store
         .add_random_key(
@@ -173,21 +167,24 @@ async fn world(otp: &str, require: Option<&str>) -> World {
     World {
         kdc: Kdc::new(config, store),
         log,
+        statuses: Mutex::default(),
         _dir: dir,
     }
 }
 
-async fn run(
-    kdc: &Kdc<MemoryStore>,
-    config: AsExchangeConfig,
-    password: &str,
-) -> Result<Credential, Krb5Error> {
+async fn run(w: &World, config: AsExchangeConfig, password: &str) -> Result<Credential, Krb5Error> {
     let mut ex = AsExchange::new(config, password);
     let mut input = Vec::new();
     loop {
         match ex.step(&input)? {
             StepResult::SendToKdc { data, .. } | StepResult::RetryTcp { data, .. } => {
-                input = kdc.handle(&data).await;
+                input = w.kdc.handle(&data).await;
+                if let Ok(e) = rasn::der::decode::<KrbErrorMsg>(&input) {
+                    if let Some(t) = e.e_text {
+                        let status = String::from_utf8_lossy(t.as_bytes()).into_owned();
+                        w.statuses.lock().unwrap().push(status);
+                    }
+                }
             }
             StepResult::Complete => return ex.credential().cloned(),
         }
@@ -199,7 +196,7 @@ async fn otp_login(
     value: &str,
     server: Option<PrincipalName>,
 ) -> Result<Credential, Krb5Error> {
-    let armor = run(&w.kdc, AsExchangeConfig::new(name("armoruser"), REALM), PW)
+    let armor = run(w, AsExchangeConfig::new(name("armoruser"), REALM), PW)
         .await
         .expect("armor TGT");
     let mut cfg = AsExchangeConfig::new(name("user"), REALM);
@@ -211,7 +208,7 @@ async fn otp_login(
         pin: None,
     });
     // A wrong password: only the OTP reply key (the armor key) can work.
-    run(&w.kdc, cfg, "wrong-password").await
+    run(w, cfg, "wrong-password").await
 }
 
 fn log(w: &World) -> Vec<(String, String)> {
@@ -238,6 +235,26 @@ async fn wrong_otp_is_preauth_failed() {
         other => panic!("expected PREAUTH_FAILED, got {other:?}"),
     }
     assert_eq!(log(&w), vec![pair("user", "reject")]);
+}
+
+fn statuses(w: &World) -> Vec<String> {
+    w.statuses.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn unknown_token_type_is_a_config_error() {
+    let w = world(r#"[{"type":"nope"}]"#, None).await;
+    assert!(otp_login(&w, "accept", None).await.is_err());
+    assert!(statuses(&w).iter().any(|s| s == "OTP_BAD_CONFIG"));
+    assert!(log(&w).is_empty());
+}
+
+#[tokio::test]
+async fn unreachable_radius_server_is_reported() {
+    let w = world("[]", None).await;
+    std::fs::remove_file(w._dir.path().join("DEFAULT.socket")).unwrap();
+    assert!(otp_login(&w, "accept", None).await.is_err());
+    assert!(statuses(&w).iter().any(|s| s == "OTP_RADIUS_UNREACHABLE"));
 }
 
 #[tokio::test]
@@ -274,7 +291,7 @@ async fn without_fast_no_otp_challenge_is_offered() {
         value: Some("accept".into()),
         pin: None,
     });
-    assert!(run(&w.kdc, cfg, "wrong-password").await.is_err());
+    assert!(run(&w, cfg, "wrong-password").await.is_err());
     assert!(log(&w).is_empty());
 }
 

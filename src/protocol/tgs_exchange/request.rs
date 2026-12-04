@@ -29,7 +29,7 @@ impl TgsExchange {
         // Build KDC-REQ-BODY
         let target_realm = self.tgt_target_realm();
         let realm = GeneralString::from_bytes(target_realm.as_bytes())
-            .map_err(|_| Krb5Error::ReplyValidation("invalid realm string"))?;
+            .map_err(|_| Krb5Error::InvalidRequest("invalid realm string"))?;
 
         let kdc_opts = match self.s4u_kdc_options() {
             Some(opts) => opts,
@@ -43,7 +43,7 @@ impl TgsExchange {
         // Request 10h lifetime; KDC will cap to its policy maximum
         let till = now_kerberos()
             .checked_add_signed(chrono::Duration::hours(10))
-            .ok_or(Krb5Error::ReplyValidation("till overflow"))?;
+            .ok_or(Krb5Error::InvalidRequest("till overflow"))?;
 
         let enc_authorization_data = match &self.authdata {
             Some(ad) => {
@@ -184,7 +184,7 @@ impl TgsExchange {
             .with_timezone(&UTC_OFFSET);
 
         let crealm = GeneralString::from_bytes(self.cur_tgt.crealm.as_bytes())
-            .map_err(|_| Krb5Error::ReplyValidation("invalid crealm string"))?;
+            .map_err(|_| Krb5Error::InvalidRequest("invalid crealm string"))?;
 
         let authenticator = Authenticator {
             authenticator_vno: 5,
@@ -220,7 +220,7 @@ impl TgsExchange {
         let ap_req_der = rasn::der::encode(&ap_req)?;
 
         Ok(PaData {
-            padata_type: PA_TGS_REQ,
+            padata_type: PaDataType::TgsReq as i32,
             padata_value: ap_req_der.into(),
         })
     }
@@ -237,7 +237,7 @@ pub(super) fn build_pa_pac_options() -> Result<PaData, Krb5Error> {
     let der = rasn::der::encode(&pac_options)?;
 
     Ok(PaData {
-        padata_type: PA_PAC_OPTIONS,
+        padata_type: PaDataType::PacOptions as i32,
         padata_value: der.into(),
     })
 }
@@ -287,28 +287,10 @@ impl TgsExchange {
         // cross-realm TGT we used to make this request also had it.
         // This prevents a foreign KDC from unilaterally granting
         // delegation rights.
-        let mut referral_flags = enc_part.flags;
+        let mut referral_tgt = crate::protocol::kdc_rep::credential_from_rep(rep, enc_part);
         if !self.cur_tgt.flags.contains(TicketFlags::OK_AS_DELEGATE) {
-            *referral_flags &= !TicketFlags::OK_AS_DELEGATE;
+            *referral_tgt.flags &= !TicketFlags::OK_AS_DELEGATE;
         }
-
-        let referral_tgt = Credential {
-            client: rep.cname.clone(),
-            crealm: String::from_utf8_lossy(rep.crealm.as_bytes()).to_string(),
-            server: enc_part.sname.clone(),
-            srealm: String::from_utf8_lossy(enc_part.srealm.as_bytes()).to_string(),
-            session_key: enc_part.key.clone(),
-            times: TicketTimes {
-                authtime: enc_part.authtime,
-                starttime: enc_part.starttime,
-                endtime: enc_part.endtime,
-                renew_till: enc_part.renew_till,
-            },
-            ticket: rep.ticket.clone(),
-            flags: referral_flags,
-            addresses: enc_part.caddr.clone(),
-            authdata: None,
-        };
 
         // Use the referral TGT for the next request
         self.cur_tgt = referral_tgt;

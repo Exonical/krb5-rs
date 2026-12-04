@@ -99,12 +99,12 @@ mod imp {
             let key = local_tgt
                 .find_key(None, KvnoSel::Highest, &self.permitted())
                 .ok_or_else(|| KdcError::generic("FRESHNESS_TOKEN"))?;
-            let profile =
-                find_etype(key.key.keytype).map_err(|_| KdcError::generic("FRESHNESS_TOKEN"))?;
+            let profile = find_etype(key.key.keytype)
+                .map_err(|e| KdcError::generic_from("FRESHNESS_TOKEN", e))?;
             let ts = u32::try_from(now.timestamp()).unwrap_or(0).to_be_bytes();
             let sum = profile
                 .checksum(key.key.key_bytes(), key_usage::PA_AS_FRESHNESS, &ts)
-                .map_err(|_| KdcError::generic("FRESHNESS_TOKEN"))?;
+                .map_err(|e| KdcError::generic_from("FRESHNESS_TOKEN", e))?;
             let mut token = ts.to_vec();
             token.extend_from_slice(&key.kvno.to_be_bytes());
             token.extend(sum);

@@ -114,10 +114,15 @@ fn io_err(what: &str, e: std::io::Error) -> StoreError {
     StoreError::unavailable(format!("{what}: {e}"))
 }
 
-fn sync_file(path: &Path) {
-    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
-        let _ = f.sync_all();
-    }
+/// Fsync `path`; a file that does not exist (an absent sidecar) is fine.
+fn sync_file(path: &Path) -> Result<(), StoreError> {
+    let f = match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_err(&format!("opening {}", path.display()), e)),
+    };
+    f.sync_all()
+        .map_err(|e| io_err(&format!("syncing {}", path.display()), e))
 }
 
 impl TursoReplica {
@@ -616,6 +621,39 @@ impl ReplicaSink for TursoReplica {
     }
 }
 
+/// Make the staged rebuild database current on disk: copy the auth state,
+/// record the checkpoint, fold and sync the log, then point `CURRENT` at it.
+async fn publish(
+    replica: &TursoReplica,
+    old_current: &Inner,
+    inner: &Inner,
+    file_name: &str,
+    snapshot_ts: ReplicationTs,
+) -> Result<(), StoreError> {
+    replica.copy_auth_state(old_current, inner).await?;
+    replica
+        .write_tx(inner, |conn| {
+            Box::pin(async move {
+                write_checkpoint(conn, snapshot_ts, Some(snapshot_ts)).await?;
+                Ok(())
+            })
+        })
+        .await?;
+    // Fold the log into the database file while nobody reads it, then
+    // make both durable before the pointer names the new database.
+    {
+        let conn = inner.conn().await;
+        query(&conn, "PRAGMA wal_checkpoint(TRUNCATE)", Vec::new())
+            .await
+            .map_err(map_err)?;
+    }
+    let dir = &replica.0.dir;
+    for f in sidecars(file_name) {
+        sync_file(&dir.join(f))?;
+    }
+    TursoReplica::write_pointer(dir, file_name)
+}
+
 /// A snapshot being written into a new database (see
 /// [`ReplicaSink::begin_rebuild`]).
 pub struct TursoRebuild {
@@ -649,27 +687,12 @@ impl RebuildWriter for TursoRebuild {
         } = self;
         let _auth_state_guard = replica.0.auth_state_writes.write().await;
         let old_current = replica.current();
-        replica.copy_auth_state(&old_current, &inner).await?;
-        let ts = snapshot_ts;
-        replica
-            .write_tx(&inner, |conn| {
-                Box::pin(async move {
-                    write_checkpoint(conn, ts, Some(ts)).await?;
-                    Ok(())
-                })
-            })
-            .await?;
-        // Fold the log into the database file while nobody reads it, then
-        // make both durable before the pointer names the new database.
-        {
-            let conn = inner.conn().await;
-            let _ = query(&conn, "PRAGMA wal_checkpoint(TRUNCATE)", Vec::new()).await;
+        if let Err(e) = publish(&replica, &old_current, &inner, &file_name, snapshot_ts).await {
+            // `CURRENT` still names the old database: discard the staged one.
+            drop(inner);
+            remove_db_files(&replica.0.dir, &file_name);
+            return Err(e);
         }
-        let dir = &replica.0.dir;
-        for f in sidecars(&file_name) {
-            sync_file(&dir.join(f));
-        }
-        TursoReplica::write_pointer(dir, &file_name)?;
         let old = {
             let mut current = replica.0.current.write().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *current, inner)
@@ -704,5 +727,25 @@ impl RebuildWriter for TursoRebuild {
         drop(inner);
         remove_db_files(&replica.0.dir, &file_name);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_file_allows_missing_file_and_reports_other_errors() {
+        let dir = std::env::temp_dir().join(format!("krb5-rs-sync-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("db");
+        std::fs::write(&file, b"x").unwrap();
+
+        assert!(sync_file(&dir.join("absent")).is_ok());
+        assert!(sync_file(&file).is_ok());
+        // A directory cannot be opened for writing, so the error must surface.
+        assert!(sync_file(&dir).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

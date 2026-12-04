@@ -3,7 +3,7 @@
 //! `krb5_make_authdata_kdc_issued` / `krb5_verify_authdata_kdc_issued`
 //! (lib/krb5/krb/authdata_enc.c).
 
-use super::{AuthdataRequest, KdcAuthdata, Principal, MSG_TGS_REQ};
+use super::{AuthdataRequest, KdcAuthdata, MSG_TGS_REQ};
 use crate::pac::AD_IF_RELEVANT;
 use crate::plugin::rpc::{ERROR_TABLE_BASE_KRB5, KRB_ERR_GENERIC};
 use crate::types::{AuthorizationDataElement, EncTicketPart, EncryptionKey};
@@ -23,7 +23,7 @@ pub use crate::authdata::make_authdata_kdc_issued;
 pub fn verify_authdata_kdc_issued(
     key: &EncryptionKey,
     el: &AuthorizationDataElement,
-) -> Option<(Option<Principal>, Vec<AuthorizationDataElement>)> {
+) -> Option<crate::authdata::KdcIssued> {
     crate::authdata::verify_authdata_kdc_issued(key, el)
         .ok()
         .flatten()

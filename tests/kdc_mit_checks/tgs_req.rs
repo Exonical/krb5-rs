@@ -22,14 +22,14 @@ async fn plain_tgs(f: &Fixture, tgt: &Credential) -> Run<Credential> {
 }
 
 #[derive(Clone)]
-struct ToggleLookupStore {
+pub(super) struct ToggleLookupStore {
     inner: Arc<Mutex<MemoryStore>>,
     mode: Arc<AtomicU8>,
     toggled_name: PrincipalName,
 }
 
 impl ToggleLookupStore {
-    fn new(inner: MemoryStore, toggled_name: PrincipalName) -> Self {
+    pub(super) fn new(inner: MemoryStore, toggled_name: PrincipalName) -> Self {
         Self {
             inner: Arc::new(Mutex::new(inner)),
             mode: Arc::new(AtomicU8::new(0)),
@@ -41,7 +41,7 @@ impl ToggleLookupStore {
         self.mode.store(1, Ordering::SeqCst);
     }
 
-    fn mark_unavailable(&self) {
+    pub(super) fn mark_unavailable(&self) {
         self.mode.store(2, Ordering::SeqCst);
     }
 }

@@ -43,12 +43,12 @@ fn ts_of(s: &str) -> Result<ReplicationTs, StoreError> {
         .map_err(|e| StoreError::corrupt(e.to_string()))
 }
 
-fn to_i64(n: u64) -> Result<i64, StoreError> {
-    i64::try_from(n).map_err(|_| StoreError::conflict("value out of range"))
+fn to_i64(field: &str, n: u64) -> Result<i64, StoreError> {
+    i64::try_from(n).map_err(|_| StoreError::rejected(format!("{field} out of range: {n}")))
 }
 
-fn opt_u(n: Option<u64>) -> Result<Option<i64>, StoreError> {
-    n.map(to_i64).transpose()
+fn opt_u(field: &str, n: Option<u64>) -> Result<Option<i64>, StoreError> {
+    n.map(|n| to_i64(field, n)).transpose()
 }
 
 /// Extra bucket overlap for the closed-timestamp lead and maximum HLC skew
@@ -327,7 +327,6 @@ async fn log(tx: &Tx, entity: &str, realm: &str, key: &str, op: &str) -> Result<
     Ok(())
 }
 
-/// Write `sp` (insert or update) and its keys, then log it.
 /// The master-key list of `realm`'s `K/M`, read in the write transaction,
 /// so a write wraps new keys under the active master key and can decrypt
 /// entries another administrator rewrapped (`kdb_get_active_mkey` rereads
@@ -353,7 +352,8 @@ async fn masters_in_tx(
     })?)
 }
 
-/// Write a new principal; `Conflict` if a live one has its name.
+/// The lockout counters of a row whose first columns are `fail_count,
+/// last_failed, last_success`.
 fn auth_state_of(row: &Row) -> AuthState {
     AuthState {
         fail_count: u32::try_from(row.get::<_, i64>(0)).unwrap_or(u32::MAX),
@@ -400,6 +400,22 @@ async fn delete_auth_state(tx: &Tx, realm: &str, key: &str) -> Result<(), TxErro
     Ok(())
 }
 
+/// Soft-delete `key`'s active replicated lockout and log the lift, if any.
+async fn lift_lockout(tx: &Tx, realm: &str, key: &str) -> Result<(), TxError> {
+    let lifted = tx
+        .execute(
+            "UPDATE lockouts SET deleted = true \
+             WHERE realm = $1 AND name = $2 AND deleted = false",
+            &[&realm, &key],
+        )
+        .await?;
+    if lifted > 0 {
+        log(tx, "lockout", realm, key, "delete").await?;
+    }
+    Ok(())
+}
+
+/// Write a new principal; `Conflict` if a live one has its name.
 async fn insert_principal(tx: &Tx, sp: &StoredPrincipal) -> Result<(), TxError> {
     let key = encode_principal_key(&sp.name)?;
     let exists = tx
@@ -415,12 +431,14 @@ async fn insert_principal(tx: &Tx, sp: &StoredPrincipal) -> Result<(), TxError> 
     }
 }
 
+/// Write `sp` (insert or update) and its keys, then log it.
 async fn write_principal(tx: &Tx, sp: &StoredPrincipal, create: bool) -> Result<(), TxError> {
     let key = encode_principal_key(&sp.name)?;
     let name_type = i64::from(sp.name.name_type);
     let attributes = i64::from(sp.attributes);
-    let (max_life, max_renewable) = (opt_u(sp.max_life)?, opt_u(sp.max_renewable_life)?);
-    let epoch = to_i64(sp.security_epoch)?;
+    let max_life = opt_u("max_life", sp.max_life)?;
+    let max_renewable = opt_u("max_renewable_life", sp.max_renewable_life)?;
+    let epoch = to_i64("security_epoch", sp.security_epoch)?;
     let tl_data = encode_tl_data(&sp.tl_data)?;
     let params: Params<'_> = &[
         &sp.realm,
@@ -503,7 +521,7 @@ async fn write_policy(tx: &Tx, p: &Policy, create: bool) -> Result<(), TxError> 
         v(p.max_life),
         v(p.max_renewable_life),
     );
-    let epoch = to_i64(p.security_epoch)?;
+    let epoch = to_i64("security_epoch", p.security_epoch)?;
     let tl = (!p.tl_data.is_empty())
         .then(|| p.tl_data_bytes())
         .transpose()?;
@@ -1491,16 +1509,7 @@ impl AdminStore for CockroachStore {
                     write_principal(&tx, &sp, false).await?;
                     if unlocked {
                         // An administrative unlock lifts the replicated lockout.
-                        let lifted = tx
-                            .execute(
-                                "UPDATE lockouts SET deleted = true \
-                                 WHERE realm = $1 AND name = $2 AND deleted = false",
-                                &[&realm_s, key_ref],
-                            )
-                            .await?;
-                        if lifted > 0 {
-                            log(&tx, "lockout", &realm_s, key_ref, "delete").await?;
-                        }
+                        lift_lockout(&tx, &realm_s, key_ref).await?;
                         // MIT zeroes `fail_auth_count` (svr_principal.c:677).
                         tx.execute(
                             "UPDATE auth_state SET fail_count = 0 WHERE realm = $1 AND name = $2",
@@ -1545,16 +1554,7 @@ impl AdminStore for CockroachStore {
                     .await?;
                     delete_auth_state(&tx, &realm, key).await?;
                     log(&tx, "principal", &realm, key, "delete").await?;
-                    let lifted = tx
-                        .execute(
-                            "UPDATE lockouts SET deleted = true \
-                             WHERE realm = $1 AND name = $2 AND deleted = false",
-                            &[&realm, key],
-                        )
-                        .await?;
-                    if lifted > 0 {
-                        log(&tx, "lockout", &realm, key, "delete").await?;
-                    }
+                    lift_lockout(&tx, &realm, key).await?;
                     Ok(true)
                 })
             })
@@ -1719,7 +1719,8 @@ impl AuthoritativeState for CockroachStore {
         let unlock_at: Option<i64> = row.get(2);
         let has_lockout: bool = row.get(3);
         Ok(SecurityState {
-            epoch: u64::try_from(row.get::<_, i64>(0)).unwrap_or(0),
+            epoch: u64::try_from(row.get::<_, i64>(0))
+                .map_err(|_| StoreError::corrupt("negative epoch"))?,
             disabled: attributes & i64::from(PrincipalAttributes::DISALLOW_ALL_TIX.bits()) != 0,
             locked: has_lockout && unlock_at.is_none_or(|u| u > now_unix()),
         })
@@ -2215,7 +2216,8 @@ impl ReplicaRegistry for CockroachStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{scan_buckets, ReplicationTs};
+    use super::{opt_u, scan_buckets, to_i64, ReplicationTs};
+    use krb5_rs::kdc::StoreErrorKind;
 
     const SECOND: i64 = 1_000_000_000;
     const TRANSACTION_TIMEOUT_MS: i64 = 30_000;
@@ -2288,5 +2290,27 @@ mod tests {
 
         assert_eq!((negative_lower, zero_upper), (-4, 0));
         assert_eq!((zero_lower, next_upper), (-4, 0));
+    }
+
+    #[test]
+    fn to_i64_rejects_out_of_range_naming_the_field() {
+        assert_eq!(to_i64("security_epoch", 7), Ok(7));
+        assert_eq!(to_i64("security_epoch", i64::MAX as u64), Ok(i64::MAX));
+        let e = to_i64("security_epoch", u64::MAX).unwrap_err();
+        assert_eq!(e.kind(), StoreErrorKind::Rejected);
+        assert!(e.message().contains("security_epoch"), "{}", e.message());
+    }
+
+    #[test]
+    fn opt_u_rejects_out_of_range_naming_the_field() {
+        assert_eq!(opt_u("max_life", None), Ok(None));
+        assert_eq!(opt_u("max_life", Some(3600)), Ok(Some(3600)));
+        let e = opt_u("max_renewable_life", Some(u64::MAX)).unwrap_err();
+        assert_eq!(e.kind(), StoreErrorKind::Rejected);
+        assert!(
+            e.message().contains("max_renewable_life"),
+            "{}",
+            e.message()
+        );
     }
 }

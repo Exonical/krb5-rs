@@ -340,10 +340,15 @@ async fn main() {
         tracing::info!("listening on {addr}");
         let proxy = proxy.clone();
         let tls = tls.clone();
+        let addr = *addr;
         tasks.push(tokio::spawn(async move {
             loop {
-                let Ok((tcp, _)) = listener.accept().await else {
-                    continue;
+                let tcp = match listener.accept().await {
+                    Ok((tcp, _)) => tcp,
+                    Err(e) => {
+                        tracing::warn!("accept on {addr}: {e}");
+                        continue;
+                    }
                 };
                 let proxy = proxy.clone();
                 let tls = tls.clone();

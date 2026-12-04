@@ -22,7 +22,7 @@ use chrono::{Timelike, Utc};
 use rasn::types::{GeneralString, OctetString};
 
 use crate::crypto::util::generate_random;
-use crate::crypto::{find_cksumtype, find_etype, key_usage};
+use crate::crypto::{find_cksumtype, find_etype, key_usage, EtypeProfile};
 use crate::error::Krb5Error;
 use crate::types::*;
 
@@ -238,10 +238,8 @@ pub fn encrypt_ticket_part(
     part: &EncTicketPart,
 ) -> Result<Ticket, Krb5Error> {
     let plain = rasn::der::encode(part)?;
-    let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
-    let cipher = profile
-        .encrypt(key.key_bytes(), key_usage::TICKET, &plain)
-        .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+    let profile = find_etype(key.keytype)?;
+    let cipher = profile.encrypt(key.key_bytes(), key_usage::TICKET, &plain)?;
     Ok(Ticket {
         tkt_vno: 5,
         realm: GeneralString::from_bytes(realm.as_bytes())
@@ -501,11 +499,9 @@ impl AuthContext {
     /// `k5_generate_and_save_subkey` (gen_save_subkey.c): random key of the
     /// given etype, stored as BOTH send and recv subkey.
     pub(crate) fn generate_and_save_subkey(&mut self, etype: i32) -> Result<(), Krb5Error> {
-        let profile = find_etype(etype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(etype)?;
         let rnd = generate_random(profile.key_bytes());
-        let kb = profile
-            .random_to_key(&rnd)
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let kb = profile.random_to_key(&rnd)?;
         let key = EncryptionKey::new(etype, kb.to_vec());
         self.send_subkey = Some(key.clone());
         self.recv_subkey = Some(key);
@@ -614,6 +610,18 @@ impl AuthContext {
             }
         }
         false
+    }
+
+    /// Advance the local sequence number after sending a KRB-SAFE, KRB-PRIV
+    /// or KRB-CRED message (mk_safe.c:163-164, mk_priv.c:139-140,
+    /// mk_cred.c:201-202).
+    fn bump_local_seq(&mut self) {
+        if self
+            .flags
+            .intersects(AuthContextFlags::DO_SEQUENCE | AuthContextFlags::RET_SEQUENCE)
+        {
+            self.local_seq = self.local_seq.wrapping_add(1);
+        }
     }
 
     /// privsafe.c:37-68 `k5_privsafe_gen_rdata`.

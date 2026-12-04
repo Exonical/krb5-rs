@@ -4,29 +4,16 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
 
 const REALM: &str = "IPROP.TEST";
 const MASTER: &str = "master-password\nmaster-password\n";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> TempDir {
-        let dir = std::env::temp_dir().join(format!("krb5rs_iprop_{}_{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        TempDir(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("krb5rs_iprop_{tag}_"))
+        .tempdir()
+        .expect("temp dir")
 }
 
 fn slash(p: &Path) -> String {
@@ -43,16 +30,16 @@ fn write_conf_for(dir: &TempDir, name: &str, iprop: bool, library: Option<&str>)
     let module = library.map_or_else(String::new, |l| {
         format!("  database_module = m\n }}\n[dbmodules]\n m = {{\n  db_library = {l}\n")
     });
-    let db = dir.path(name);
+    let db = dir.path().join(name);
     std::fs::create_dir_all(&db).expect("db dir");
-    let conf = dir.path(&format!("{name}.conf"));
+    let conf = dir.path().join(format!("{name}.conf"));
     std::fs::write(
         &conf,
         format!(
             "[realms]\n {REALM} = {{\n  database_name = {}\n  key_stash_file = {}\n  \
              supported_enctypes = aes256-cts-hmac-sha1-96:normal\n  iprop_enable = {iprop}\n{module} }}\n",
             slash(&db.join("principal")),
-            slash(&dir.path("stash")),
+            slash(&dir.path().join("stash")),
         ),
     )
     .expect("kdc.conf");
@@ -89,7 +76,7 @@ fn kdb_ok(conf: &Path, args: &[&str], stdin: &str) -> String {
 }
 
 fn kproplog(dir: &TempDir, conf: &Path, args: &[&str]) -> String {
-    let krb5 = dir.path("krb5.conf");
+    let krb5 = dir.path().join("krb5.conf");
     std::fs::write(&krb5, format!("[libdefaults]\n default_realm = {REALM}\n")).expect("krb5.conf");
     let out = Command::new(env!("CARGO_BIN_EXE_krb5-rs-kproplog"))
         .args(args)
@@ -124,7 +111,7 @@ fn file_store_admin_changes_are_logged_like_db2() {
 }
 
 fn admin_changes_are_logged(tag: &str, library: Option<&str>) {
-    let dir = TempDir::new(tag);
+    let dir = temp_dir(tag);
     let primary = write_conf_for(&dir, "primary", true, library);
     kdb_ok(&primary, &["create", "-s"], MASTER);
     kdb_ok(&primary, &["addprinc", "alice"], "alice-password\n");
@@ -157,7 +144,7 @@ fn admin_changes_are_logged(tag: &str, library: Option<&str>) {
     let tail = kproplog(&dir, &primary, &["-e", "1"]);
     assert_eq!(tail.matches("Update Entry").count(), 1, "{tail}");
 
-    let dump = dir.path("ipropx.dump");
+    let dump = dir.path().join("ipropx.dump");
     let dump_s = dump.to_string_lossy().to_string();
     kdb_ok(&primary, &["dump", "-i1", &dump_s], "");
     let text = std::fs::read_to_string(&dump).expect("dump");
@@ -170,7 +157,7 @@ fn admin_changes_are_logged(tag: &str, library: Option<&str>) {
     assert!(std::fs::read_to_string(&dump)
         .expect("dump")
         .contains("stale"));
-    let legacy = dir.path("iprop.dump");
+    let legacy = dir.path().join("iprop.dump");
     kdb_ok(&primary, &["dump", "-i", &legacy.to_string_lossy()], "");
     let legacy_text = std::fs::read_to_string(&legacy).expect("dump");
     assert!(
@@ -209,12 +196,12 @@ fn admin_changes_are_logged(tag: &str, library: Option<&str>) {
 
 #[test]
 fn update_loads_log_each_principal_and_policies_reset_the_log() {
-    let dir = TempDir::new("update");
+    let dir = temp_dir("update");
     let primary = write_conf(&dir, "primary", true);
     kdb_ok(&primary, &["create", "-s"], MASTER);
     kdb_ok(&primary, &["addprinc", "-randkey", "alice"], "");
     kdb_ok(&primary, &["addprinc", "-randkey", "bob"], "");
-    let bob = dir.path("bob.dump").to_string_lossy().to_string();
+    let bob = dir.path().join("bob.dump").to_string_lossy().to_string();
     kdb_ok(&primary, &["dump", &bob, "bob@IPROP\\.TEST"], "");
     let before: u32 = field(&kproplog(&dir, &primary, &["-h"]), "Last serial #")
         .parse()
@@ -234,7 +221,7 @@ fn update_loads_log_each_principal_and_policies_reset_the_log() {
     );
 
     kdb_ok(&primary, &["addpol", "p1"], "");
-    let full = dir.path("full.dump").to_string_lossy().to_string();
+    let full = dir.path().join("full.dump").to_string_lossy().to_string();
     kdb_ok(&primary, &["dump", &full], "");
     kdb_ok(&primary, &["addprinc", "-randkey", "carol"], "");
     kdb_ok(&primary, &["load", "-update", &full], "");
@@ -246,7 +233,7 @@ fn update_loads_log_each_principal_and_policies_reset_the_log() {
 /// A dump of `bob` and `alice` where `bob` carries 80000 bytes of TL data: too
 /// large for any ulog block (`kdb_log.c:203-222`).
 fn oversized_dump(dir: &TempDir, primary: &Path) -> String {
-    let path = dir.path("big.dump");
+    let path = dir.path().join("big.dump");
     kdb_ok(
         primary,
         &["dump", &path.to_string_lossy(), "(alice|bob)@IPROP\\.TEST"],
@@ -273,7 +260,7 @@ fn oversized_dump(dir: &TempDir, primary: &Path) -> String {
 
 #[test]
 fn update_load_too_large_for_the_log_changes_nothing() {
-    let dir = TempDir::new("oversized");
+    let dir = temp_dir("oversized");
     let primary = write_conf(&dir, "primary", true);
     kdb_ok(&primary, &["create", "-s"], MASTER);
     kdb_ok(&primary, &["addprinc", "-randkey", "alice"], "");
@@ -298,22 +285,22 @@ fn update_load_too_large_for_the_log_changes_nothing() {
 
 #[test]
 fn iprop_options_need_iprop_enable() {
-    let dir = TempDir::new("off");
+    let dir = temp_dir("off");
     let conf = write_conf(&dir, "kdc", false);
     kdb_ok(&conf, &["create", "-s"], MASTER);
-    let dump = dir.path("d");
+    let dump = dir.path().join("d");
     let out = kdb(&conf, &["dump", "-i1", &dump.to_string_lossy()], "");
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("Iprop not enabled"));
     kdb_ok(&conf, &["dump", &dump.to_string_lossy()], "");
     let out = kdb(&conf, &["load", "-i", &dump.to_string_lossy()], "");
     assert!(String::from_utf8_lossy(&out.stderr).contains("Iprop not enabled"));
-    assert!(!dir.path("kdc/principal.ulog").exists());
+    assert!(!dir.path().join("kdc/principal.ulog").exists());
 }
 
 #[test]
 fn legacy_iprop_dump_with_policies_loads() {
-    let dir = TempDir::new("legacy");
+    let dir = temp_dir("legacy");
     let primary = write_conf(&dir, "primary", true);
     kdb_ok(&primary, &["create", "-s"], MASTER);
     kdb_ok(&primary, &["addpol", "-maxlife", "1h", "p1"], "");
@@ -322,7 +309,7 @@ fn legacy_iprop_dump_with_policies_loads() {
         &["addprinc", "-randkey", "-policy", "p1", "erin"],
         "",
     );
-    let dump = dir.path("iprop.dump");
+    let dump = dir.path().join("iprop.dump");
     let dump_s = dump.to_string_lossy().to_string();
     kdb_ok(&primary, &["dump", "-i", &dump_s], "");
     assert!(std::fs::read_to_string(&dump)
@@ -336,18 +323,18 @@ fn legacy_iprop_dump_with_policies_loads() {
 
 #[test]
 fn database_override_logs_to_its_own_ulog() {
-    let dir = TempDir::new("override");
+    let dir = temp_dir("override");
     let conf = write_conf(&dir, "primary", true);
-    let alt = dir.path("alt");
+    let alt = dir.path().join("alt");
     std::fs::create_dir_all(&alt).expect("alt dir");
     let alt_db = alt.join("principal");
     let alt_s = alt_db.to_string_lossy().to_string();
     kdb_ok(&conf, &["-d", &alt_s, "create", "-s"], MASTER);
     kdb_ok(&conf, &["-d", &alt_s, "addprinc", "-randkey", "dave"], "");
     assert!(alt.join("principal.ulog").exists());
-    assert!(!dir.path("primary").join("principal.ulog").exists());
+    assert!(!dir.path().join("primary").join("principal.ulog").exists());
 
-    let explicit = dir.path("primary").join("principal.ulog");
+    let explicit = dir.path().join("primary").join("principal.ulog");
     let text = std::fs::read_to_string(&conf).expect("conf");
     std::fs::write(
         &conf,

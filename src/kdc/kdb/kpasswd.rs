@@ -5,7 +5,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use chrono::{Timelike, Utc};
+use chrono::Utc;
 use rasn::prelude::*;
 
 use super::admin::{rejection_code, AdminOps};
@@ -364,26 +364,17 @@ fn local_address(local: &SocketAddr) -> HostAddress {
 /// The KRB-ERROR `process_chpw_request` sends when no KRB-PRIV could be
 /// made (`schpw.c:309-340`).
 fn kpasswd_error(realm: &str, server: &PrincipalName, code: i32, e_data: Vec<u8>) -> Vec<u8> {
-    let now = Utc::now();
     let code = if (0..=KRB_ERR_MAX).contains(&code) {
         code
     } else {
         KRB_ERR_GENERIC
     };
+    // schpw.c:322-323 sets susec to 0 and stime to the current second.
+    let (stime, _) = KrbErrorMsg::server_time(Utc::now());
+    let realm = GeneralString::from_bytes(realm.as_bytes()).unwrap_or_default();
     let msg = KrbErrorMsg {
-        pvno: 5,
-        msg_type: 30,
-        ctime: None,
-        cusec: None,
-        stime: now.with_nanosecond(0).unwrap_or(now).fixed_offset(),
-        susec: 0,
-        error_code: code,
-        crealm: None,
-        cname: None,
-        realm: GeneralString::from_bytes(realm.as_bytes()).unwrap_or_default(),
-        sname: server.clone(),
-        e_text: None,
         e_data: Some(OctetString::from(e_data)),
+        ..KrbErrorMsg::new(code, realm, server.clone(), stime, 0)
     };
     rasn::der::encode(&msg).unwrap_or_default()
 }
