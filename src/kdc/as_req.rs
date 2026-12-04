@@ -26,8 +26,8 @@ use crate::protocol::ap::encrypt_ticket_part;
 use crate::types::error_codes::*;
 use crate::types::{
     is_anonymous_name, AsRep, EncAsRepPart, EncKdcRepPart, EncTicketPart, EncryptedData,
-    EncryptionKey, KdcOptions, KdcRep, KdcReq, KerberosFlags, LastReqEntry, PaData, PaDataType,
-    PrincipalName, Realm, Ticket, TicketFlags, TransitedEncoding, ANONYMOUS_REALM,
+    EncryptionKey, KdcOptions, KdcRep, KdcReq, KerberosFlags, LastReqEntry, NameType, PaData,
+    PaDataType, PrincipalName, Realm, Ticket, TicketFlags, TransitedEncoding, ANONYMOUS_REALM,
 };
 
 /// `KRB5_NT_X500_PRINCIPAL`.
@@ -195,7 +195,9 @@ impl<S: PrincipalStore> Kdc<S> {
         // client referral if KRB5_KDB_FLAG_REFERRAL_OK (do_as_req.c:575-577,
         // 609-616), with the canonical client in the error (:806).
         if client.realm != server.realm {
-            if !(opts.contains(KdcOptions::CANONICALIZE) || cname.name_type == 10 || cert.is_some())
+            if !(opts.contains(KdcOptions::CANONICALIZE)
+                || cname.name_type == NameType::Enterprise as i32
+                || cert.is_some())
             {
                 return Err(KdcError::new(
                     KDC_ERR_C_PRINCIPAL_UNKNOWN,
@@ -525,8 +527,10 @@ impl<S: PrincipalStore> Kdc<S> {
             replaced.is_some() || otp_key.is_some(),
             || {
                 use super::plugins::{kdb_flags, AuthdataRequest, MSG_AS_REQ};
-                // KRB5_NT_ENTERPRISE_PRINCIPAL.
-                let enterprise = body.cname.as_ref().is_some_and(|c| c.name_type == 10);
+                let enterprise = body
+                    .cname
+                    .as_ref()
+                    .is_some_and(|c| c.name_type == NameType::Enterprise as i32);
                 AuthdataRequest {
                     flags: kdb_flags::CLIENT
                         | if canonicalize || enterprise {

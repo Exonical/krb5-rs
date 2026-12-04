@@ -8,7 +8,8 @@ use std::os::unix::net::UnixStream;
 use super::marshal::{marshal_cred, marshal_mcred, marshal_princ, unmarshal_cred, unmarshal_princ};
 use super::retrieve::retrieve_in;
 use super::{
-    config_cred, config_matches, CcCredential, CcError, Ccache, MatchCred, MatchFlags, CONFIG_REALM,
+    cc_io, config_cred, config_matches, CcCredential, CcError, Ccache, MatchCred, MatchFlags,
+    CONFIG_REALM,
 };
 use crate::types::PrincipalName;
 
@@ -150,10 +151,6 @@ fn map_invalid(e: CcError) -> CcError {
         CcError::Format => malformed(),
         e => e,
     }
-}
-
-fn cc_io() -> CcError {
-    CcError::code("KRB5_CC_IO", "Credentials cache I/O operation failed")
 }
 
 /// A connection to the KCM daemon (`struct kcmio`).

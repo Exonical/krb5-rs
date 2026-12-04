@@ -327,7 +327,6 @@ async fn log(tx: &Tx, entity: &str, realm: &str, key: &str, op: &str) -> Result<
     Ok(())
 }
 
-/// Write `sp` (insert or update) and its keys, then log it.
 /// The master-key list of `realm`'s `K/M`, read in the write transaction,
 /// so a write wraps new keys under the active master key and can decrypt
 /// entries another administrator rewrapped (`kdb_get_active_mkey` rereads
@@ -353,7 +352,8 @@ async fn masters_in_tx(
     })?)
 }
 
-/// Write a new principal; `Conflict` if a live one has its name.
+/// The lockout counters of a row whose first columns are `fail_count,
+/// last_failed, last_success`.
 fn auth_state_of(row: &Row) -> AuthState {
     AuthState {
         fail_count: u32::try_from(row.get::<_, i64>(0)).unwrap_or(u32::MAX),
@@ -400,6 +400,7 @@ async fn delete_auth_state(tx: &Tx, realm: &str, key: &str) -> Result<(), TxErro
     Ok(())
 }
 
+/// Write a new principal; `Conflict` if a live one has its name.
 async fn insert_principal(tx: &Tx, sp: &StoredPrincipal) -> Result<(), TxError> {
     let key = encode_principal_key(&sp.name)?;
     let exists = tx
@@ -415,6 +416,7 @@ async fn insert_principal(tx: &Tx, sp: &StoredPrincipal) -> Result<(), TxError> 
     }
 }
 
+/// Write `sp` (insert or update) and its keys, then log it.
 async fn write_principal(tx: &Tx, sp: &StoredPrincipal, create: bool) -> Result<(), TxError> {
     let key = encode_principal_key(&sp.name)?;
     let name_type = i64::from(sp.name.name_type);

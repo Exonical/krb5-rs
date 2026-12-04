@@ -62,7 +62,7 @@ fn corrupt(message: impl Into<String>) -> StoreError {
     StoreError::corrupt(message)
 }
 
-fn bytes_tl(entry: &MitEntry, kind: u16) -> Option<&[u8]> {
+pub(super) fn bytes_tl(entry: &MitEntry, kind: u16) -> Option<&[u8]> {
     entry
         .tl_data
         .iter()
@@ -70,7 +70,7 @@ fn bytes_tl(entry: &MitEntry, kind: u16) -> Option<&[u8]> {
         .map(|tl| tl.data.as_slice())
 }
 
-fn get_u32_tl(entry: &MitEntry, kind: u16) -> Result<Option<u32>, StoreError> {
+pub(super) fn get_u32_tl(entry: &MitEntry, kind: u16) -> Result<Option<u32>, StoreError> {
     let Some(bytes) = bytes_tl(entry, kind) else {
         return Ok(None);
     };
@@ -102,7 +102,10 @@ pub fn update_tl_data(entry: &mut MitEntry, tl: &[TlData]) {
     }
 }
 
-fn set_tl(entry: &mut MitEntry, kind: u16, data: Option<Vec<u8>>) {
+/// Replace every TL data of `kind` with `data` (or remove them for `None`),
+/// keeping the position of the first one; a new type is appended. Unlike
+/// [`update_tl_data`], which prepends a new type as MIT does.
+pub(super) fn set_tl(entry: &mut MitEntry, kind: u16, data: Option<Vec<u8>>) {
     let first = entry.tl_data.iter().position(|tl| tl.kind == kind);
     entry.tl_data.retain(|tl| tl.kind != kind);
     if let Some(data) = data {
@@ -269,17 +272,33 @@ pub fn constrained_delegation_values(entry: &MitEntry) -> Result<Vec<String>, St
         .collect()
 }
 
-fn mod_principal_data(entry: &MitEntry) -> Result<Option<(u32, Vec<u8>)>, StoreError> {
+/// `krb5_dbe_lookup_mod_princ_data`: the `KRB5_TL_MOD_PRINC` timestamp and
+/// unparsed modifier name.
+pub(super) fn mod_principal_data(entry: &MitEntry) -> Result<Option<(u32, Vec<u8>)>, StoreError> {
     let Some(bytes) = bytes_tl(entry, MOD_PRINC) else {
         return Ok(None);
     };
+    let (timestamp, name) = split_mod_princ(bytes)?;
+    Ok(Some((timestamp, name.to_vec())))
+}
+
+fn split_mod_princ(bytes: &[u8]) -> Result<(u32, &[u8]), StoreError> {
     if bytes.len() < 5 || bytes.last() != Some(&0) || bytes[4..bytes.len() - 1].contains(&0) {
         return Err(corrupt("malformed MIT MOD_PRINC tl-data"));
     }
     let mut timestamp = [0; 4];
     timestamp.copy_from_slice(&bytes[..4]);
-    let timestamp = u32::from_le_bytes(timestamp);
-    Ok(Some((timestamp, bytes[4..bytes.len() - 1].to_vec())))
+    Ok((u32::from_le_bytes(timestamp), &bytes[4..bytes.len() - 1]))
+}
+
+/// The `KRB5_TL_MOD_PRINC` layout: little-endian `seconds`, then the
+/// unparsed modifier `name` and a NUL.
+pub(super) fn mod_princ_bytes(seconds: u32, name: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(4 + name.len() + 1);
+    data.extend_from_slice(&seconds.to_le_bytes());
+    data.extend_from_slice(name);
+    data.push(0);
+    data
 }
 
 fn policy_and_history_from_tl(
@@ -576,31 +595,20 @@ fn update_mod_principal(
     let seconds = u32::try_from(stamp.timestamp())
         .map_err(|_| StoreError::backend("MIT MOD_PRINC timestamp outside u32 range"))?;
     let bytes = if let Some(existing) = bytes_tl(entry, MOD_PRINC) {
-        if existing.len() < 5
-            || existing.last() != Some(&0)
-            || existing[4..existing.len() - 1].contains(&0)
-        {
-            return Err(corrupt("malformed MIT MOD_PRINC tl-data"));
-        }
-        let mut updated = existing.to_vec();
-        updated[..4].copy_from_slice(&seconds.to_le_bytes());
-        if let Some(mod_by) = mod_by {
-            if mod_by.contains(&0) {
+        let (_, existing_by) = split_mod_princ(existing)?;
+        let name = match mod_by {
+            Some(mod_by) if mod_by.contains(&0) => {
                 return Err(StoreError::backend("NUL in MIT modifier principal"));
             }
-            updated.truncate(4);
-            updated.extend_from_slice(mod_by);
-            updated.push(0);
-        }
-        updated
+            Some(mod_by) => mod_by,
+            None => existing_by,
+        };
+        mod_princ_bytes(seconds, name)
     } else {
         let creator = mod_by
             .or(creator)
             .ok_or_else(|| corrupt("new MIT record has no creator principal"))?;
-        let mut data = seconds.to_le_bytes().to_vec();
-        data.extend_from_slice(creator);
-        data.push(0);
-        data
+        mod_princ_bytes(seconds, creator)
     };
     set_tl(entry, MOD_PRINC, Some(bytes));
     Ok(())

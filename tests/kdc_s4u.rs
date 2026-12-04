@@ -21,6 +21,10 @@ use md5::{Digest, Md5};
 use rasn::types::{BitString, GeneralString, OctetString};
 use std::sync::{Arc, Mutex};
 
+#[path = "common/mod.rs"]
+mod common;
+use common::krb_error::kdc_err;
+
 const REALM: &str = "S4U.REALM";
 const PW: &str = "s4u-password";
 const NONCE: u32 = 0x1111_2222;
@@ -483,18 +487,6 @@ impl X509 {
 
 fn forwardable(c: &Credential) -> bool {
     c.flags.contains(TicketFlags::FORWARDABLE)
-}
-
-fn kdc_err(r: Result<Credential, Krb5Error>) -> (i32, String) {
-    match r {
-        Err(Krb5Error::KdcError(m)) => (
-            m.error_code,
-            m.e_text
-                .map(|t| String::from_utf8_lossy(t.as_bytes()).to_string())
-                .unwrap_or_default(),
-        ),
-        other => panic!("expected a KDC error, got {other:?}"),
-    }
 }
 
 const SELF_OK: PrincipalAttributes = PrincipalAttributes::OK_TO_AUTH_AS_DELEGATE;

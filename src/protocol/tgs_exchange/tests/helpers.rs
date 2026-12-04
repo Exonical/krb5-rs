@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::credential::TicketTimes;
 
 pub(super) fn make_time(secs: i64) -> KerberosTime {
     let utc = FixedOffset::east_opt(0).expect("UTC");

@@ -10,7 +10,7 @@
 use super::*;
 use crate::crypto::hmac_md5_checksum;
 use crate::types::{
-    CksumType, KdcRep, PaForUser, PaPacOptions, PaS4uX509User, S4uUserId, Ticket,
+    CksumType, KdcRep, NameType, PaForUser, PaPacOptions, PaS4uX509User, S4uUserId, Ticket,
     PA_PAC_OPTIONS_RBCD, S4U_OPTS_USE_REPLY_KEY_USAGE,
 };
 
@@ -20,12 +20,8 @@ const KEYUSAGE_APP_DATA_CKSUM: i32 = 17;
 const KEYUSAGE_S4U_REQUEST: i32 = 26;
 /// `KRB5_KEYUSAGE_PA_S4U_X509_USER_REPLY`.
 const KEYUSAGE_S4U_REPLY: i32 = 27;
-/// `CKSUMTYPE_HMAC_MD5_ARCFOUR`.
-const CKSUMTYPE_HMAC_MD5: i32 = -138;
 /// `KRB5_NT_SRV_INST`.
 const NT_SRV_INST: i32 = 2;
-/// `KRB5_NT_ENTERPRISE_PRINCIPAL`.
-const NT_ENTERPRISE: i32 = 10;
 /// `KDC_TKT_COMMON_MASK` (krb5.hin), the ticket flags `FLAGS2OPTS` copies
 /// into the request options (get_creds.c:244).
 const KDC_TKT_COMMON_MASK: u32 = 0x5480_0000;
@@ -107,7 +103,7 @@ fn checksum_over(
     usage: i32,
     data: &[u8],
 ) -> Result<Vec<u8>, Krb5Error> {
-    if cksum_type == CKSUMTYPE_HMAC_MD5 {
+    if cksum_type == CksumType::HmacMd5 as i32 {
         return hmac_md5_checksum(key.key_bytes(), usage, data)
             .map(|c| c.to_vec())
             .map_err(|e| Krb5Error::Crypto(e.to_string()));
@@ -177,7 +173,7 @@ fn convert_to_enterprise(name: &PrincipalName, realm: &str) -> Result<PrincipalN
     comp.push(b'@');
     comp.extend_from_slice(realm.as_bytes());
     Ok(PrincipalName {
-        name_type: NT_ENTERPRISE,
+        name_type: NameType::Enterprise as i32,
         name_string: vec![GeneralString::from_bytes(&comp)
             .map_err(|_| Krb5Error::ReplyValidation("invalid principal name"))?],
     })
@@ -537,7 +533,7 @@ impl TgsExchange {
                 data.extend_from_slice(realm.as_bytes());
                 data.extend_from_slice(package.as_bytes());
                 let sum = checksum_over(
-                    CKSUMTYPE_HMAC_MD5,
+                    CksumType::HmacMd5 as i32,
                     &self.cur_tgt.session_key,
                     KEYUSAGE_APP_DATA_CKSUM,
                     &data,
@@ -546,7 +542,7 @@ impl TgsExchange {
                     user_name: user.clone(),
                     user_realm: crealm,
                     cksum: Checksum {
-                        cksumtype: CKSUMTYPE_HMAC_MD5,
+                        cksumtype: CksumType::HmacMd5 as i32,
                         checksum: sum.into(),
                     },
                     auth_package: package,
@@ -773,7 +769,7 @@ mod tests {
             name_string: vec![gs("a/b"), gs("h@x\\y\tz")],
         };
         let e = convert_to_enterprise(&name, "R").expect("enterprise");
-        assert_eq!(e.name_type, NT_ENTERPRISE);
+        assert_eq!(e.name_type, NameType::Enterprise as i32);
         assert_eq!(e.name_string.len(), 1);
         assert_eq!(e.name_string[0].as_bytes(), b"a/b/h@x\\y\tz@R");
     }

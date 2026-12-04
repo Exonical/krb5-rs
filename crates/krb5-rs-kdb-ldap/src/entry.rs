@@ -8,6 +8,7 @@ use krb5_rs::kdc::kdb::mit::{
     LAST_ADMIN_UNLOCK, LAST_PWD_CHANGE, MKVNO,
 };
 use krb5_rs::kdc::store::StoreError;
+use krb5_rs::kdc::PrincipalAttributes;
 use krb5_rs::types::PrincipalName;
 
 use crate::attr::{epoch_time, string_time, tl_from_value, tl_to_value};
@@ -240,7 +241,7 @@ pub fn mit_entry(a: &Attrs, name: PrincipalName, realm: String) -> Result<MitEnt
     if a.first("nsAccountLock")
         .is_some_and(|v| v.eq_ignore_ascii_case("TRUE"))
     {
-        e.attributes |= 0x40; // KRB5_KDB_DISALLOW_ALL_TIX
+        e.attributes |= PrincipalAttributes::DISALLOW_ALL_TIX.bits();
     }
     Ok(e)
 }
@@ -372,6 +373,28 @@ pub fn put_values(e: &MitEntry, policy_dn: impl Fn(&str) -> String) -> Result<Va
 mod tests {
     use super::*;
     use krb5_rs::kdc::kdb::mit::KeyData;
+
+    #[test]
+    fn ns_account_lock_sets_disallow_all_tix() {
+        let mut a = Attrs::default();
+        a.text.insert("krbticketflags".into(), vec!["128".into()]);
+        a.text.insert("nsaccountlock".into(), vec!["true".into()]);
+        let e = mit_entry(
+            &a,
+            PrincipalName::new_principal("alice"),
+            "EXAMPLE.COM".into(),
+        )
+        .unwrap();
+        assert_eq!(e.attributes, 0x80 | 0x40);
+        a.text.insert("nsaccountlock".into(), vec!["FALSE".into()]);
+        let e = mit_entry(
+            &a,
+            PrincipalName::new_principal("alice"),
+            "EXAMPLE.COM".into(),
+        )
+        .unwrap();
+        assert_eq!(e.attributes, 0x80);
+    }
 
     #[test]
     fn put_then_read_round_trips() {

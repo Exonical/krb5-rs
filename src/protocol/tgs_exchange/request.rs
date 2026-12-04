@@ -287,28 +287,10 @@ impl TgsExchange {
         // cross-realm TGT we used to make this request also had it.
         // This prevents a foreign KDC from unilaterally granting
         // delegation rights.
-        let mut referral_flags = enc_part.flags;
+        let mut referral_tgt = crate::protocol::kdc_rep::credential_from_rep(rep, enc_part);
         if !self.cur_tgt.flags.contains(TicketFlags::OK_AS_DELEGATE) {
-            *referral_flags &= !TicketFlags::OK_AS_DELEGATE;
+            *referral_tgt.flags &= !TicketFlags::OK_AS_DELEGATE;
         }
-
-        let referral_tgt = Credential {
-            client: rep.cname.clone(),
-            crealm: String::from_utf8_lossy(rep.crealm.as_bytes()).to_string(),
-            server: enc_part.sname.clone(),
-            srealm: String::from_utf8_lossy(enc_part.srealm.as_bytes()).to_string(),
-            session_key: enc_part.key.clone(),
-            times: TicketTimes {
-                authtime: enc_part.authtime,
-                starttime: enc_part.starttime,
-                endtime: enc_part.endtime,
-                renew_till: enc_part.renew_till,
-            },
-            ticket: rep.ticket.clone(),
-            flags: referral_flags,
-            addresses: enc_part.caddr.clone(),
-            authdata: None,
-        };
 
         // Use the referral TGT for the next request
         self.cur_tgt = referral_tgt;
