@@ -165,21 +165,30 @@ enum DaemonStore {
     Test(Arc<TestStore>, Arc<metrics::Metrics>),
 }
 
+/// Matches every `DaemonStore` variant, binding its store and metrics to the
+/// given patterns, and evaluates `$body` in each arm. The backend list and its
+/// feature gates live only here.
+macro_rules! each_store {
+    ($self:expr, ($store:pat, $metrics:pat) => $body:expr) => {
+        match $self {
+            DaemonStore::Memory($store, $metrics) => $body,
+            DaemonStore::File($store, $metrics) => $body,
+            #[cfg(feature = "klmdb")]
+            DaemonStore::Lmdb($store, $metrics) => $body,
+            #[cfg(feature = "kdb2")]
+            DaemonStore::Db2($store, $metrics) => $body,
+            #[cfg(feature = "turso")]
+            DaemonStore::Turso($store, $metrics) => $body,
+            #[cfg(feature = "kldap")]
+            DaemonStore::Ldap($store, $metrics) => $body,
+            DaemonStore::Test($store, $metrics) => $body,
+        }
+    };
+}
+
 impl DaemonStore {
     fn metrics(&self) -> &metrics::Metrics {
-        match self {
-            DaemonStore::Memory(_, metrics) => metrics,
-            DaemonStore::File(_, metrics) => metrics,
-            #[cfg(feature = "klmdb")]
-            DaemonStore::Lmdb(_, metrics) => metrics,
-            #[cfg(feature = "kdb2")]
-            DaemonStore::Db2(_, metrics) => metrics,
-            #[cfg(feature = "turso")]
-            DaemonStore::Turso(_, metrics) => metrics,
-            #[cfg(feature = "kldap")]
-            DaemonStore::Ldap(_, metrics) => metrics,
-            DaemonStore::Test(_, metrics) => metrics,
-        }
+        each_store!(self, (_, metrics) => metrics)
     }
 }
 
@@ -190,19 +199,7 @@ impl PrincipalStore for DaemonStore {
         realm: &str,
     ) -> Result<Option<PrincipalEntry>, StoreError> {
         let start = std::time::Instant::now();
-        let result = match self {
-            DaemonStore::Memory(s, _) => s.lookup(name, realm).await,
-            DaemonStore::File(s, _) => s.lookup(name, realm).await,
-            #[cfg(feature = "klmdb")]
-            DaemonStore::Lmdb(s, _) => s.lookup(name, realm).await,
-            #[cfg(feature = "kdb2")]
-            DaemonStore::Db2(s, _) => s.lookup(name, realm).await,
-            #[cfg(feature = "turso")]
-            DaemonStore::Turso(s, _) => s.lookup(name, realm).await,
-            #[cfg(feature = "kldap")]
-            DaemonStore::Ldap(s, _) => s.lookup(name, realm).await,
-            DaemonStore::Test(s, _) => s.lookup(name, realm).await,
-        };
+        let result = each_store!(self, (s, _) => s.lookup(name, realm).await);
         self.metrics()
             .observe_principal_lookup(start.elapsed(), result.is_ok());
         result
@@ -215,35 +212,11 @@ impl PrincipalStore for DaemonStore {
         realm: &str,
         referral_ok: bool,
     ) -> Result<Option<PrincipalEntry>, StoreError> {
-        match self {
-            DaemonStore::Memory(s, _) => s.lookup_s4u_x509(cert, name, realm, referral_ok).await,
-            DaemonStore::File(s, _) => s.lookup_s4u_x509(cert, name, realm, referral_ok).await,
-            #[cfg(feature = "klmdb")]
-            DaemonStore::Lmdb(s, _) => s.lookup_s4u_x509(cert, name, realm, referral_ok).await,
-            #[cfg(feature = "kdb2")]
-            DaemonStore::Db2(s, _) => s.lookup_s4u_x509(cert, name, realm, referral_ok).await,
-            #[cfg(feature = "turso")]
-            DaemonStore::Turso(s, _) => s.lookup_s4u_x509(cert, name, realm, referral_ok).await,
-            #[cfg(feature = "kldap")]
-            DaemonStore::Ldap(s, _) => s.lookup_s4u_x509(cert, name, realm, referral_ok).await,
-            DaemonStore::Test(s, _) => s.lookup_s4u_x509(cert, name, realm, referral_ok).await,
-        }
+        each_store!(self, (s, _) => s.lookup_s4u_x509(cert, name, realm, referral_ok).await)
     }
 
     fn issue_pac(&self, req: krb5_rs::kdc::IssuePac<'_>) -> Result<(), StoreError> {
-        match self {
-            DaemonStore::Memory(s, _) => s.issue_pac(req),
-            DaemonStore::File(s, _) => s.issue_pac(req),
-            #[cfg(feature = "klmdb")]
-            DaemonStore::Lmdb(s, _) => s.issue_pac(req),
-            #[cfg(feature = "kdb2")]
-            DaemonStore::Db2(s, _) => s.issue_pac(req),
-            #[cfg(feature = "turso")]
-            DaemonStore::Turso(s, _) => s.issue_pac(req),
-            #[cfg(feature = "kldap")]
-            DaemonStore::Ldap(s, _) => s.issue_pac(req),
-            DaemonStore::Test(s, _) => s.issue_pac(req),
-        }
+        each_store!(self, (s, _) => s.issue_pac(req))
     }
 }
 
