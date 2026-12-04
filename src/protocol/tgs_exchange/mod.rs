@@ -16,7 +16,7 @@ use chrono::{Timelike, Utc};
 use rasn::types::GeneralString;
 use zeroize::Zeroizing;
 
-use super::credential::{Credential, TicketTimes};
+use super::credential::Credential;
 use super::error_codes::ErrorCode;
 use super::fast::{FastMsgType, FastState};
 use super::validate::{now_kerberos, time_diff, DEFAULT_MAX_CLOCK_SKEW, UTC_OFFSET};
