@@ -307,4 +307,4 @@ mod imp {
     }
 }
 
-pub(in crate::kdc) use imp::hw_authent;
+pub(in crate::kdc) use imp::{hw_authent, Verified};
