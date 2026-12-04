@@ -10,8 +10,8 @@
 use super::*;
 use crate::crypto::hmac_md5_checksum;
 use crate::types::{
-    KdcRep, PaForUser, PaPacOptions, PaS4uX509User, S4uUserId, Ticket, PA_PAC_OPTIONS_RBCD,
-    S4U_OPTS_USE_REPLY_KEY_USAGE,
+    CksumType, KdcRep, PaForUser, PaPacOptions, PaS4uX509User, S4uUserId, Ticket,
+    PA_PAC_OPTIONS_RBCD, S4U_OPTS_USE_REPLY_KEY_USAGE,
 };
 
 /// `KRB5_PADATA_FOR_USER`.
@@ -282,7 +282,7 @@ fn verify_s4u2self_reply(
         Some(u) if !u.name_string.is_empty() => u,
         _ => return Err(MODIFIED),
     };
-    if !matches!(rep.cksum.cksumtype, 15 | 16 | 19 | 20 | CKSUMTYPE_HMAC_MD5) {
+    if !CksumType::try_from(rep.cksum.cksumtype).is_ok_and(CksumType::is_keyed) {
         return Err(Krb5Error::ReplyValidation("S4U checksum is not keyed"));
     }
     let realm = name_str(&rep.user_id.crealm);

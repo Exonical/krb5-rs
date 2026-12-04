@@ -171,7 +171,11 @@ impl TryFrom<i32> for EncType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum CksumType {
+    Crc32 = 1,
+    RsaMd4 = 2,
     RsaMd5 = 7,
+    NistSha = 9,
+    Sha1 = 14,
     HmacSha196Aes128 = 15,
     HmacSha196Aes256 = 16,
     HmacSha256128Aes128 = 19,
@@ -184,7 +188,11 @@ impl TryFrom<i32> for CksumType {
 
     fn try_from(value: i32) -> Result<Self, Self::Error> {
         match value {
+            1 => Ok(Self::Crc32),
+            2 => Ok(Self::RsaMd4),
             7 => Ok(Self::RsaMd5),
+            9 => Ok(Self::NistSha),
+            14 => Ok(Self::Sha1),
             15 => Ok(Self::HmacSha196Aes128),
             16 => Ok(Self::HmacSha196Aes256),
             19 => Ok(Self::HmacSha256128Aes128),
@@ -192,6 +200,28 @@ impl TryFrom<i32> for CksumType {
             -138 => Ok(Self::HmacMd5),
             other => Err(other),
         }
+    }
+}
+
+impl CksumType {
+    /// A keyed type this crate implements (`krb5_c_is_keyed_cksum` true).
+    pub const fn is_keyed(self) -> bool {
+        matches!(
+            self,
+            Self::HmacSha196Aes128
+                | Self::HmacSha196Aes256
+                | Self::HmacSha256128Aes128
+                | Self::HmacSha384192Aes256
+                | Self::HmacMd5
+        )
+    }
+
+    /// An unkeyed type (`CKSUM_UNKEYED` in MIT `cksumtypes.c`).
+    pub const fn is_unkeyed(self) -> bool {
+        matches!(
+            self,
+            Self::Crc32 | Self::RsaMd4 | Self::RsaMd5 | Self::NistSha | Self::Sha1
+        )
     }
 }
 

@@ -9,12 +9,8 @@ use crate::sam2::{
     SamFlags, SamResponse2, AP_ERR_BAD_INTEGRITY, KEYUSAGE_CHALLENGE_CKSUM, KEYUSAGE_RESPONSE,
     LIBOS_CANTREADPWD, PA_SAM_RESPONSE_2, SAM_INVALID_ETYPE, SAM_NO_CHECKSUM, SAM_UNSUPPORTED,
 };
-use crate::types::{EncryptedData, EncryptionKey, PaData};
+use crate::types::{CksumType, EncryptedData, EncryptionKey, PaData};
 use crate::Krb5Error;
-
-/// Checksum types `krb5_c_is_keyed_cksum` reports as unkeyed: CRC32,
-/// RSA-MD4, RSA-MD5, NIST-SHA and SHA-1.
-const UNKEYED: [i32; 5] = [1, 2, 7, 9, 14];
 
 /// `SAMDATA`: the field (at most `max` bytes) or the default.
 fn samdata(field: &Option<OctetString>, default: &str, max: usize) -> String {
@@ -103,7 +99,7 @@ impl AsExchange {
         let key_profile = find_etype(as_key.keytype).map_err(crypto)?;
         let mut valid = false;
         for ck in &sc2.cksum {
-            if UNKEYED.contains(&ck.cksumtype) {
+            if CksumType::try_from(ck.cksumtype).is_ok_and(CksumType::is_unkeyed) {
                 continue;
             }
             if key_profile.checksum_type() != ck.cksumtype {
