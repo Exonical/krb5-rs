@@ -1719,7 +1719,8 @@ impl AuthoritativeState for CockroachStore {
         let unlock_at: Option<i64> = row.get(2);
         let has_lockout: bool = row.get(3);
         Ok(SecurityState {
-            epoch: u64::try_from(row.get::<_, i64>(0)).unwrap_or(0),
+            epoch: u64::try_from(row.get::<_, i64>(0))
+                .map_err(|_| StoreError::corrupt("negative epoch"))?,
             disabled: attributes & i64::from(PrincipalAttributes::DISALLOW_ALL_TIX.bits()) != 0,
             locked: has_lockout && unlock_at.is_none_or(|u| u > now_unix()),
         })
