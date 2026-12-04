@@ -91,9 +91,9 @@ path = "src/bin/k5srvutil.rs"
 
 [dependencies]
 krb5-rs = { path = "../..", features = ["client", "gssapi", "pkinit", "dns", "kdc"] }
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4.38", default-features = false, features = ["clock", "unstable-locales"] }
-rasn = "0.28"
+rasn = "0.30"
 dns-lookup = "4"
 rpassword = "7"
 zeroize = "1"

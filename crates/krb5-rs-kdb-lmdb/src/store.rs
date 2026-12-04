@@ -20,7 +20,7 @@ use krb5_rs::kdc::{
 };
 use krb5_rs::types::{EncryptionKey, KerberosString, KerberosTime, PrincipalName};
 
-type Db = Database<Bytes, Bytes>;
+type Db = Database<'static, Bytes, Bytes>;
 type MainEnv = Env<WithoutTls>;
 type LockoutEnv = Env<WithTls>;
 
@@ -559,39 +559,18 @@ impl LmdbStore {
         create_lockout: bool,
     ) -> Result<Self, StoreError> {
         let main_env = open_main_env(&main_path(database_name), &options)?;
-        let mut txn = main_env
-            .write_txn()
-            .map_err(|e| backend("opening principal write transaction", e))?;
-        let principal_db = main_env
-            .create_database::<Bytes, Bytes>(&mut txn, Some("principal"))
-            .map_err(|e| backend("opening principal database", e))?;
-        let policy_db = main_env
-            .create_database::<Bytes, Bytes>(&mut txn, Some("policy"))
-            .map_err(|e| backend("opening policy database", e))?;
-        txn.commit()
-            .map_err(|e| backend("committing primary databases", e))?;
+        let [principal_db, policy_db] = create_databases(&main_env, ["principal", "policy"])
+            .map_err(|e| backend("opening primary databases", e))?;
 
         let lockout = if !options.disable_lockout || !options.disable_last_success {
             let env = open_lockout_env(&lockout_path(database_name), &options)?;
-            let mut txn = env
-                .write_txn()
-                .map_err(|e| backend("opening lockout write transaction", e))?;
-            let db = env
-                .create_database::<Bytes, Bytes>(&mut txn, Some("lockout"))
+            let [db] = create_databases(&env, ["lockout"])
                 .map_err(|e| backend("opening lockout database", e))?;
-            txn.commit()
-                .map_err(|e| backend("committing lockout database", e))?;
             Some((env, db))
         } else if create_lockout || !lockout_path(database_name).exists() {
             let env = open_lockout_env(&lockout_path(database_name), &options)?;
-            let mut txn = env
-                .write_txn()
-                .map_err(|e| backend("creating disabled lockout environment", e))?;
-            let _db = env
-                .create_database::<Bytes, Bytes>(&mut txn, Some("lockout"))
+            create_databases(&env, ["lockout"])
                 .map_err(|e| backend("creating disabled lockout database", e))?;
-            txn.commit()
-                .map_err(|e| backend("committing disabled lockout database", e))?;
             drop(env);
             None
         } else {
@@ -1525,15 +1504,11 @@ impl LmdbStore {
         let held = ulog.as_ref().map(Ulog::lock).transpose()?;
         let mut logged = Vec::new();
         let env = open_main_env(&main, &options)?;
+        let [principal_db, policy_db] = create_databases(&env, ["principal", "policy"])
+            .map_err(|e| backend("opening primary databases", e))?;
         let mut txn = env
             .write_txn()
             .map_err(|e| backend("opening load transaction", e))?;
-        let principal_db = env
-            .create_database::<Bytes, Bytes>(&mut txn, Some("principal"))
-            .map_err(|e| backend("opening principal database", e))?;
-        let policy_db = env
-            .create_database::<Bytes, Bytes>(&mut txn, Some("policy"))
-            .map_err(|e| backend("opening policy database", e))?;
         if !update {
             principal_db
                 .clear(&mut txn)
@@ -1562,12 +1537,11 @@ impl LmdbStore {
                 .map_err(|e| backend("loading policy", e))?;
         }
         let lockout_env = open_lockout_env(&lockout_path(database_name), &options)?;
+        let [lockout_db] = create_databases(&lockout_env, ["lockout"])
+            .map_err(|e| backend("opening lockout database", e))?;
         let mut lockout_txn = lockout_env
             .write_txn()
             .map_err(|e| backend("opening lockout load transaction", e))?;
-        let lockout_db = lockout_env
-            .create_database::<Bytes, Bytes>(&mut lockout_txn, Some("lockout"))
-            .map_err(|e| backend("opening lockout database", e))?;
         if !options.disable_lockout || !options.disable_last_success {
             for entry in entries {
                 let key = unparse_name(&entry.principal, &entry.realm);
@@ -1613,6 +1587,23 @@ impl LmdbStore {
         }
         Ok(())
     }
+}
+
+/// Opens (creating if missing) the named databases in one committed
+/// transaction, as heed requires before they are used elsewhere.
+fn create_databases<T, const N: usize>(env: &Env<T>, names: [&str; N]) -> heed::Result<[Db; N]> {
+    let wtxn = env.write_txn()?;
+    env.create_databases_and_commit(wtxn, |opener, wtxn| {
+        let mut dbs = Vec::with_capacity(N);
+        for name in names {
+            dbs.push(opener.create_database::<Bytes, Bytes>(wtxn, Some(name))?);
+        }
+        let dbs: [_; N] = dbs
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one database per name"));
+        Ok(heed::CommitOrAbort::<_, ()>::Commit(dbs))
+    })
+    .map(heed::CommitOrAbort::unwrap_commit)
 }
 
 fn creator_name(realm: &str) -> Vec<u8> {

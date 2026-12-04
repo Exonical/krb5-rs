@@ -1,5 +1,6 @@
 //! Tiny PEM reader/writer (RFC 7468) so no base64 crate is needed.
 
+#[cfg(any(test, feature = "test-pki"))]
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn b64_value(c: u8) -> Option<u8> {
@@ -56,6 +57,7 @@ pub fn decode_all(text: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 /// Encode `der` as a PEM block with the given label.
+#[cfg(any(test, feature = "test-pki"))]
 pub fn encode(label: &str, der: &[u8]) -> String {
     let mut body = String::new();
     for chunk in der.chunks(3) {

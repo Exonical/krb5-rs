@@ -243,7 +243,7 @@ impl rasn::Encode for EncryptionKey {
         &self,
         encoder: &mut E,
         tag: Tag,
-        constraints: Constraints,
+        constraints: &Constraints,
         identifier: Identifier,
     ) -> Result<(), E::Error> {
         let wire = EncryptionKeyWire {
@@ -258,7 +258,7 @@ impl rasn::Decode for EncryptionKey {
     fn decode_with_tag_and_constraints<D: rasn::Decoder>(
         decoder: &mut D,
         tag: Tag,
-        constraints: Constraints,
+        constraints: &Constraints,
     ) -> Result<Self, D::Error> {
         let wire = EncryptionKeyWire::decode_with_tag_and_constraints(decoder, tag, constraints)?;
         Ok(EncryptionKey::new(wire.keytype, wire.keyvalue.to_vec()))

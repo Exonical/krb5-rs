@@ -7,7 +7,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-heed = { version = "=0.22.1", default-features = false }
+heed = { version = "=0.23.1", default-features = false }
 fs2 = "0.4.3"
 krb5-rs = { path = "../..", features = ["kdc", "tokio"] }
 tokio = { version = "1.53.2", features = ["rt"] }
