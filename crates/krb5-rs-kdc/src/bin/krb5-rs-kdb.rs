@@ -15,7 +15,12 @@
 mod modules;
 
 #[cfg(feature = "kldap")]
-#[allow(dead_code)]
+// `allow`, not `expect`: krb5-rs-kdb5-ldap-util includes this file and uses
+// all of `ldap_util`, so the expectation would be unfulfilled there.
+#[allow(
+    dead_code,
+    reason = "only krb5-rs-kdb5-ldap-util calls ldap_util; this binary builds it for its tests"
+)]
 #[path = "kdb/ldap_util.rs"]
 pub(crate) mod ldap_util;
 

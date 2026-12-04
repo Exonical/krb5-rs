@@ -2770,8 +2770,6 @@ fn spawn_rpc<P: Program>(
     }
 }
 
-/// Bind every address; a failed `[::]` after another socket is only
-/// logged (dual-stack hosts), anything else is fatal.
 /// Open the realm's KDB (`kdb_init` with the stashed master key).
 async fn open_db(cfg: &RealmConfig, realm: &str, db_args: &[String], master: EncryptionKey) -> Db {
     #[cfg_attr(not(feature = "cockroach"), allow(unused_variables))]
@@ -2965,6 +2963,8 @@ pub(crate) fn local_call(
     }))
 }
 
+/// Bind every address; a failed `[::]` after another socket is only
+/// logged (dual-stack hosts), anything else is fatal.
 async fn bind_tcp(addrs: Vec<SocketAddr>, out: &mut Vec<TcpListener>) {
     for addr in addrs {
         match TcpListener::bind(addr).await {
@@ -2977,6 +2977,7 @@ async fn bind_tcp(addrs: Vec<SocketAddr>, out: &mut Vec<TcpListener>) {
     }
 }
 
+/// [`bind_tcp`] for UDP sockets.
 async fn bind_udp(addrs: Vec<SocketAddr>, out: &mut Vec<UdpSocket>) {
     for addr in addrs {
         match UdpSocket::bind(addr).await {

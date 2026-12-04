@@ -3,7 +3,7 @@
 //! S4U2Proxy for proxy credentials (init_sec_context.c `get_credentials`).
 
 use super::creds::{same_principal, CredsRequest, GcOptions};
-use super::vfy::{default_keytab_name, resolve_keytab, VerifyInitCredsOptions};
+use super::vfy::{default_keytab_name, newest_keytab_keys, resolve_keytab, VerifyInitCredsOptions};
 use super::KerberosClient;
 use crate::ccache::{new_unique, resolve, AnyCcache, CcContext, CcCredential, Ccache};
 use crate::gssapi::cred::{CredCache, CredUsage, GssCred, GssName, CONF_REFRESH_TIME};
@@ -190,22 +190,10 @@ impl<T: KdcTransport> KerberosClient<T> {
                             .clone()
                             .map_or_else(|| default_client_keytab_name(profile), Ok)?;
                         let kt = resolve_keytab(&ktname).map_err(|_| nocred())?;
-                        // lookup_etypes_for_keytab: the newest kvno's keys.
-                        let entries: Vec<_> = kt
-                            .entries()
-                            .map_err(|_| nocred())?
-                            .into_iter()
-                            .filter(|e| {
-                                same_principal(&e.principal, &e.realm, n, r)
-                                    && crate::crypto::find_etype(e.key.keytype).is_ok()
-                            })
-                            .collect();
-                        let max = entries.iter().map(|e| e.kvno).max().ok_or_else(nocred)?;
-                        let keys = entries
-                            .into_iter()
-                            .filter(|e| e.kvno == max)
-                            .map(|e| e.key)
-                            .collect();
+                        let keys = newest_keytab_keys(&*kt, n, r).map_err(|_| nocred())?;
+                        if keys.is_empty() {
+                            return Err(nocred());
+                        }
                         let config = crate::protocol::AsExchangeConfig::new(n.clone(), r);
                         let tgt = self
                             .run_as_exchange(crate::protocol::AsExchange::with_keys(config, keys))

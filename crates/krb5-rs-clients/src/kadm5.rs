@@ -5,7 +5,7 @@ use std::fmt;
 
 use krb5_rs::ccache::{parse_principal, AnyCcache, Ccache};
 use krb5_rs::client::canonprinc::canonicalize_hostname;
-use krb5_rs::client::vfy::{default_keytab_name, resolve_keytab};
+use krb5_rs::client::vfy::{default_keytab_name, newest_keytab_keys, resolve_keytab};
 use krb5_rs::client::HostCanonicalization;
 use krb5_rs::gssapi::krb5::{GssFlags, Krb5Initiator};
 use krb5_rs::kdc::kdb::kadm5::{
@@ -294,26 +294,10 @@ impl Handle {
                     .clone()
                     .unwrap_or_else(|| default_keytab_name(Some(p.profile)));
                 let kt = resolve_keytab(&name).map_err(Error::Krb)?;
-                let entries: Vec<_> = kt
-                    .entries()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|e| {
-                        e.principal.name_string == me.name_string
-                            && e.realm == crealm
-                            && krb5_rs::crypto::find_etype(e.key.keytype).is_ok()
-                    })
-                    .collect();
-                let max = entries
-                    .iter()
-                    .map(|e| e.kvno)
-                    .max()
-                    .ok_or_else(|| Error::Msg("Keytab contains no suitable keys".into()))?;
-                let keys = entries
-                    .into_iter()
-                    .filter(|e| e.kvno == max)
-                    .map(|e| e.key)
-                    .collect();
+                let keys = newest_keytab_keys(&*kt, me, crealm).map_err(Error::Krb)?;
+                if keys.is_empty() {
+                    return Err(Error::Msg("Keytab contains no suitable keys".into()));
+                }
                 client
                     .acquire_tgt_with_keys(config, keys)
                     .await

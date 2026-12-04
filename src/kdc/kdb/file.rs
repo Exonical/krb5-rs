@@ -929,10 +929,7 @@ impl FileStore {
                 .get(&key_of(p))
                 .map(|o| stored_of(o).to_mit(&keys))
                 .transpose()?;
-            Ok(update_from_entry(
-                current.as_ref(),
-                &stored_of(p).to_mit(&keys)?,
-            ))
+            update_from_entry(current.as_ref(), &stored_of(p).to_mit(&keys)?)
         };
         match log {
             Log::Off => Ok((false, Vec::new())),

@@ -13,7 +13,7 @@ use std::io;
 use super::marshal::{marshal_cred, marshal_princ, unmarshal_cred, unmarshal_princ};
 use super::retrieve::retrieve_in;
 use super::{
-    config_cred, config_matches, unparse_name, CcCredential, CcError, Ccache, MatchCred,
+    cc_io, config_cred, config_matches, unparse_name, CcCredential, CcError, Ccache, MatchCred,
     MatchFlags, CONFIG_REALM,
 };
 use crate::types::PrincipalName;
@@ -535,8 +535,7 @@ impl KeyringCcache {
         if self.cache_id == 0 {
             return Err(CcError::NoFile("No credentials cache found".into()));
         }
-        let keys = sys::read(self.cache_id)
-            .map_err(|_| CcError::code("KRB5_CC_IO", "Credentials cache I/O operation failed"))?;
+        let keys = sys::read(self.cache_id).map_err(|_| cc_io())?;
         let offsets_id = search(self.cache_id, KEY_TYPE_USER, TIME_OFFSETS);
         let mut out = Vec::new();
         for chunk in keys.as_chunks::<4>().0 {
@@ -624,8 +623,7 @@ impl Ccache for KeyringCcache {
         if self.cache_id == 0 || self.princ_id == 0 {
             return Err(self.not_found());
         }
-        let p = sys::read(self.princ_id)
-            .map_err(|_| CcError::code("KRB5_CC_IO", "Credentials cache I/O operation failed"))?;
+        let p = sys::read(self.princ_id).map_err(|_| cc_io())?;
         unmarshal_princ(&p, 4)
     }
 
