@@ -145,6 +145,12 @@ struct VerifiedHeader<'r> {
     header_key: EncryptionKey,
     header: EncTicketPart,
     auth: Authenticator,
+    /// The header ticket's flags.
+    header_flags: TicketFlags,
+    /// The header ticket's starttime, else its authtime.
+    header_start: i64,
+    /// The header ticket's renew-till, else 0.
+    header_renew_till: i64,
 }
 
 /// Request state shared by the TGS stages after FAST and the server lookup.
@@ -531,6 +537,13 @@ impl<S: PrincipalStore> Kdc<S> {
         let raw_body = raw_req_body(raw).map_err(|_| KdcError::generic(STATUS))?;
         comp_cksum(&header.key, raw_body, cksum)?;
 
+        let header_flags: TicketFlags = *header.flags;
+        let header_start = header
+            .starttime
+            .as_ref()
+            .map(ts)
+            .unwrap_or(ts(&header.authtime));
+        let header_renew_till = header.renew_till.as_ref().map(ts).unwrap_or(0);
         Ok(VerifiedHeader {
             ap_bytes,
             ap,
@@ -539,6 +552,9 @@ impl<S: PrincipalStore> Kdc<S> {
             header_key,
             header,
             auth,
+            header_flags,
+            header_start,
+            header_renew_till,
         })
     }
 
@@ -690,7 +706,12 @@ impl<S: PrincipalStore> Kdc<S> {
             ..
         } = *st;
         let VerifiedHeader {
-            ref ap, ref header, ..
+            ref ap,
+            ref header,
+            header_flags,
+            header_start,
+            header_renew_till,
+            ..
         } = *hdr;
         let S4uResolution {
             ref s4u2self,
@@ -713,14 +734,7 @@ impl<S: PrincipalStore> Kdc<S> {
         {
             return Err(KdcError::new(KDC_ERR_POLICY, "ANONYMOUS NOT ALLOWED"));
         }
-        let header_flags: TicketFlags = *header.flags;
-        let header_renew_till = header.renew_till.as_ref().map(ts).unwrap_or(0);
         check_tgs_opts(opts, header_flags)?;
-        let header_start = header
-            .starttime
-            .as_ref()
-            .map(ts)
-            .unwrap_or(ts(&header.authtime));
         check_tgs_times(opts, header_start, header_renew_till, kdc_time)?;
         if opts.intersects(NON_TGT_OPTION) {
             if !names_equal(&ap.ticket.sname, sname) || ap.ticket.realm != body.realm {
@@ -894,7 +908,13 @@ impl<S: PrincipalStore> Kdc<S> {
             ref client_realm,
             ..
         } = *st;
-        let header = &hdr.header;
+        let VerifiedHeader {
+            ref header,
+            header_flags,
+            header_start,
+            header_renew_till,
+            ..
+        } = *hdr;
         let S4uResolution {
             ref s4u2self,
             ref client,
@@ -902,13 +922,6 @@ impl<S: PrincipalStore> Kdc<S> {
         } = *s4u;
         let subject_tkt = s4u.subject_tkt(header);
         let body = &req.req_body;
-        let header_flags: TicketFlags = *header.flags;
-        let header_renew_till = header.renew_till.as_ref().map(ts).unwrap_or(0);
-        let header_start = header
-            .starttime
-            .as_ref()
-            .map(ts)
-            .unwrap_or(ts(&header.authtime));
 
         let mut flags = get_ticket_flags(opts, client.as_ref(), server, Some(header_flags));
         let limits = self.limits();
