@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use krb5_rs::ccache::{
     cache_match, default_cache, new_unique, parse_principal, resolve, unparse_name, AnyCcache,
@@ -12,11 +11,11 @@ use krb5_rs::ccache::{
 use krb5_rs::client::{default_client_keytab_name, vfy::resolve_keytab, KerberosClient};
 use krb5_rs::profile::{string_to_deltat, Profile};
 use krb5_rs::protocol::{AsExchange, AsExchangeConfig, Credential, FastMode, InCcache};
-use krb5_rs::types::{KdcOptions, KerberosFlags, PrincipalName};
+use krb5_rs::types::{KdcOptions, PrincipalName};
 use krb5_rs::Krb5Error;
 use krb5_rs_clients::{
-    com_err, krb5_message, libdefault_boolean, libdefault_string, local_fqdn, progname,
-    string_to_timestamp, Getopt,
+    apply_gic_libdefaults, com_err, krb5_message, libdefault_boolean, libdefault_string,
+    local_fqdn, progname, string_to_timestamp, Getopt, GicOverrides,
 };
 
 const SHOPTS: &str = "r:fpFPn54aAVl:s:c:kit:T:RS:vX:CEI:";
@@ -676,51 +675,15 @@ fn as_config(k5: &K5, o: &Opts) -> Result<AsExchangeConfig, String> {
         },
     )));
     // get_in_tkt.c:896-1005.
-    let mut kopt = KdcOptions::empty();
-    let forwardable = if o.forwardable || o.not_forwardable {
-        o.forwardable
-    } else {
-        libdefault_boolean(p, r, "forwardable").unwrap_or(false)
+    let overrides = GicOverrides {
+        forwardable: (o.forwardable || o.not_forwardable).then_some(o.forwardable),
+        proxiable: (o.proxiable || o.not_proxiable).then_some(o.proxiable),
+        canonicalize: o.canonicalize,
+        lifetime: (o.lifetime != 0).then_some(o.lifetime),
+        renew_lifetime: (o.rlife != 0).then_some(o.rlife),
     };
-    if forwardable {
-        kopt |= KdcOptions::FORWARDABLE;
-    }
-    let proxiable = if o.proxiable || o.not_proxiable {
-        o.proxiable
-    } else {
-        libdefault_boolean(p, r, "proxiable").unwrap_or(false)
-    };
-    if proxiable {
-        kopt |= KdcOptions::PROXIABLE;
-    }
-    if o.canonicalize || libdefault_boolean(p, r, "canonicalize").unwrap_or(false) {
-        kopt |= KdcOptions::CANONICALIZE;
-    }
-    let deltat = |name: &str| -> Result<Option<i32>, String> {
-        libdefault_string(p, r, name)
-            .map(|s| string_to_deltat(&s).map_err(|e| e.to_string()))
-            .transpose()
-    };
-    let tkt_life = if o.lifetime != 0 {
-        o.lifetime
-    } else {
-        deltat("ticket_lifetime")?.unwrap_or(24 * 60 * 60)
-    };
-    let renew_life = if o.rlife != 0 {
-        o.rlife
-    } else {
-        deltat("renew_lifetime")?.unwrap_or(0)
-    };
-    if renew_life > 0 {
-        kopt |= KdcOptions::RENEWABLE;
-    }
-    c.kdc_options = KerberosFlags::new(kopt);
-    c.tkt_lifetime = Duration::from_secs(u64::try_from(tkt_life).unwrap_or(0));
-    c.renew_lifetime = Duration::from_secs(u64::try_from(renew_life).unwrap_or(0));
+    apply_gic_libdefaults(&mut c, p, r, &overrides)?;
     c.start_time = u32::try_from(o.starttime).unwrap_or(0);
-    if let Some(s) = libdefault_string(p, r, "default_tkt_enctypes") {
-        c.etypes = krb5_rs::crypto::parse_enctype_list(&s, &c.etypes);
-    }
     c.addresses = if o.addresses {
         Some(local_addresses())
     } else if o.no_addresses || libdefault_boolean(p, r, "noaddresses").unwrap_or(true) {
