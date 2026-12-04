@@ -43,12 +43,12 @@ fn ts_of(s: &str) -> Result<ReplicationTs, StoreError> {
         .map_err(|e| StoreError::corrupt(e.to_string()))
 }
 
-fn to_i64(n: u64) -> Result<i64, StoreError> {
-    i64::try_from(n).map_err(|_| StoreError::conflict("value out of range"))
+fn to_i64(field: &str, n: u64) -> Result<i64, StoreError> {
+    i64::try_from(n).map_err(|_| StoreError::rejected(format!("{field} out of range: {n}")))
 }
 
-fn opt_u(n: Option<u64>) -> Result<Option<i64>, StoreError> {
-    n.map(to_i64).transpose()
+fn opt_u(field: &str, n: Option<u64>) -> Result<Option<i64>, StoreError> {
+    n.map(|n| to_i64(field, n)).transpose()
 }
 
 /// Extra bucket overlap for the closed-timestamp lead and maximum HLC skew
@@ -436,8 +436,9 @@ async fn write_principal(tx: &Tx, sp: &StoredPrincipal, create: bool) -> Result<
     let key = encode_principal_key(&sp.name)?;
     let name_type = i64::from(sp.name.name_type);
     let attributes = i64::from(sp.attributes);
-    let (max_life, max_renewable) = (opt_u(sp.max_life)?, opt_u(sp.max_renewable_life)?);
-    let epoch = to_i64(sp.security_epoch)?;
+    let max_life = opt_u("max_life", sp.max_life)?;
+    let max_renewable = opt_u("max_renewable_life", sp.max_renewable_life)?;
+    let epoch = to_i64("security_epoch", sp.security_epoch)?;
     let tl_data = encode_tl_data(&sp.tl_data)?;
     let params: Params<'_> = &[
         &sp.realm,
@@ -520,7 +521,7 @@ async fn write_policy(tx: &Tx, p: &Policy, create: bool) -> Result<(), TxError> 
         v(p.max_life),
         v(p.max_renewable_life),
     );
-    let epoch = to_i64(p.security_epoch)?;
+    let epoch = to_i64("security_epoch", p.security_epoch)?;
     let tl = (!p.tl_data.is_empty())
         .then(|| p.tl_data_bytes())
         .transpose()?;
@@ -2214,7 +2215,8 @@ impl ReplicaRegistry for CockroachStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{scan_buckets, ReplicationTs};
+    use super::{opt_u, scan_buckets, to_i64, ReplicationTs};
+    use krb5_rs::kdc::StoreErrorKind;
 
     const SECOND: i64 = 1_000_000_000;
     const TRANSACTION_TIMEOUT_MS: i64 = 30_000;
@@ -2287,5 +2289,27 @@ mod tests {
 
         assert_eq!((negative_lower, zero_upper), (-4, 0));
         assert_eq!((zero_lower, next_upper), (-4, 0));
+    }
+
+    #[test]
+    fn to_i64_rejects_out_of_range_naming_the_field() {
+        assert_eq!(to_i64("security_epoch", 7), Ok(7));
+        assert_eq!(to_i64("security_epoch", i64::MAX as u64), Ok(i64::MAX));
+        let e = to_i64("security_epoch", u64::MAX).unwrap_err();
+        assert_eq!(e.kind(), StoreErrorKind::Rejected);
+        assert!(e.message().contains("security_epoch"), "{}", e.message());
+    }
+
+    #[test]
+    fn opt_u_rejects_out_of_range_naming_the_field() {
+        assert_eq!(opt_u("max_life", None), Ok(None));
+        assert_eq!(opt_u("max_life", Some(3600)), Ok(Some(3600)));
+        let e = opt_u("max_renewable_life", Some(u64::MAX)).unwrap_err();
+        assert_eq!(e.kind(), StoreErrorKind::Rejected);
+        assert!(
+            e.message().contains("max_renewable_life"),
+            "{}",
+            e.message()
+        );
     }
 }
