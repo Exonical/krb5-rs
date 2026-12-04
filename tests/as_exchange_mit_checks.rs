@@ -4,6 +4,10 @@
 
 use krb5_rs::crypto::find_etype;
 use krb5_rs::protocol::{AsExchange, AsExchangeConfig, StepResult};
+use krb5_rs::types::error_codes::{
+    KDC_ERR_MORE_PREAUTH_DATA_REQUIRED, KDC_ERR_PREAUTH_EXPIRED, KDC_ERR_PREAUTH_FAILED,
+    KDC_ERR_PREAUTH_REQUIRED, KDC_ERR_WRONG_REALM,
+};
 use krb5_rs::types::*;
 use krb5_rs::Krb5Error;
 use rasn::types::{GeneralString, OctetString};
@@ -37,7 +41,7 @@ fn krb_error_realm(code: i32, realm: &str, e_data: Option<Vec<u8>>) -> Vec<u8> {
 /// WRONG_REALM naming the client in `crealm` (get_in_tkt.c:1445-1458).
 fn client_referral(crealm: &str) -> Vec<u8> {
     let mut e: krb5_rs::types::KrbErrorMsg =
-        rasn::der::decode(&krb_error(68, None)).expect("decode KRB-ERROR");
+        rasn::der::decode(&krb_error(KDC_ERR_WRONG_REALM, None)).expect("decode KRB-ERROR");
     e.crealm = Some(GeneralString::from_bytes(crealm.as_bytes()).expect("realm"));
     e.cname = Some(krb5_rs::types::PrincipalName::new_principal("user"));
     rasn::der::encode(&e).expect("encode KRB-ERROR")
@@ -234,7 +238,10 @@ fn run_to_preauth_req(exchange: &mut AsExchange) -> Vec<u8> {
     unwrap_send(exchange.step(&[]).expect("initial step"));
     unwrap_send(
         exchange
-            .step(&krb_error(25, Some(method_data(true, None))))
+            .step(&krb_error(
+                KDC_ERR_PREAUTH_REQUIRED,
+                Some(method_data(true, None)),
+            ))
             .expect("PREAUTH_REQUIRED step"),
     )
 }
@@ -274,7 +281,10 @@ fn cookie_from_preauth_required_is_echoed_verbatim() {
     let cookie = b"MIT-cookie-\x00\x01\xff";
     let data = unwrap_send(
         exchange
-            .step(&krb_error(25, Some(method_data(true, Some(cookie)))))
+            .step(&krb_error(
+                KDC_ERR_PREAUTH_REQUIRED,
+                Some(method_data(true, Some(cookie))),
+            ))
             .expect("step"),
     );
     let padata = padata_of(&data);
@@ -296,7 +306,10 @@ fn newest_cookie_replaces_older_and_absent_means_none() {
     unwrap_send(exchange.step(&[]).expect("initial step"));
     let data = unwrap_send(
         exchange
-            .step(&krb_error(25, Some(method_data(true, Some(b"A1")))))
+            .step(&krb_error(
+                KDC_ERR_PREAUTH_REQUIRED,
+                Some(method_data(true, Some(b"A1"))),
+            ))
             .expect("step"),
     );
     assert_eq!(value(&padata_of(&data), PA_FX_COOKIE), Some(b"A1".to_vec()));
@@ -304,7 +317,10 @@ fn newest_cookie_replaces_older_and_absent_means_none() {
     // MORE_PREAUTH_DATA_REQUIRED (91) with no etype-info — cookie B replaces A.
     let data = unwrap_send(
         exchange
-            .step(&krb_error(91, Some(method_data(false, Some(b"B22")))))
+            .step(&krb_error(
+                KDC_ERR_MORE_PREAUTH_DATA_REQUIRED,
+                Some(method_data(false, Some(b"B22"))),
+            ))
             .expect("step 91"),
     );
     let padata = padata_of(&data);
@@ -315,7 +331,10 @@ fn newest_cookie_replaces_older_and_absent_means_none() {
     // Next error carries no cookie — none is sent.
     let data = unwrap_send(
         exchange
-            .step(&krb_error(25, Some(method_data(true, None))))
+            .step(&krb_error(
+                KDC_ERR_PREAUTH_REQUIRED,
+                Some(method_data(true, None)),
+            ))
             .expect("step"),
     );
     assert_eq!(count(&padata_of(&data), PA_FX_COOKIE), 0);
@@ -327,7 +346,10 @@ fn wrong_realm_restart_drops_cookie_and_preauth() {
     unwrap_send(exchange.step(&[]).expect("initial step"));
     unwrap_send(
         exchange
-            .step(&krb_error(25, Some(method_data(true, Some(b"A1")))))
+            .step(&krb_error(
+                KDC_ERR_PREAUTH_REQUIRED,
+                Some(method_data(true, Some(b"A1"))),
+            ))
             .expect("step"),
     );
 
@@ -356,11 +378,18 @@ fn preauth_expired_restarts_from_initial() {
     unwrap_send(exchange.step(&[]).expect("initial step"));
     unwrap_send(
         exchange
-            .step(&krb_error(25, Some(method_data(true, Some(b"A1")))))
+            .step(&krb_error(
+                KDC_ERR_PREAUTH_REQUIRED,
+                Some(method_data(true, Some(b"A1"))),
+            ))
             .expect("step"),
     );
 
-    let data = unwrap_send(exchange.step(&krb_error(90, None)).expect("step 90"));
+    let data = unwrap_send(
+        exchange
+            .step(&krb_error(KDC_ERR_PREAUTH_EXPIRED, None))
+            .expect("step 90"),
+    );
     let padata = padata_of(&data);
     assert_eq!(count(&padata, PA_FX_COOKIE), 0);
     assert_eq!(count(&padata, PA_ENC_TIMESTAMP), 0);
@@ -374,7 +403,11 @@ fn preauth_failed_before_preauth_retries_without_informational_padata() {
     let mut exchange = new_exchange();
     unwrap_send(exchange.step(&[]).expect("initial step"));
 
-    let data = unwrap_send(exchange.step(&krb_error(24, None)).expect("step 24"));
+    let data = unwrap_send(
+        exchange
+            .step(&krb_error(KDC_ERR_PREAUTH_FAILED, None))
+            .expect("step 24"),
+    );
     let padata = padata_of(&data);
     assert_eq!(count(&padata, PA_REQ_ENC_PA_REP), 0);
     assert_eq!(count(&padata, PA_AS_FRESHNESS), 0);
@@ -382,7 +415,10 @@ fn preauth_failed_before_preauth_retries_without_informational_padata() {
 
     let data = unwrap_send(
         exchange
-            .step(&krb_error(25, Some(method_data(true, None))))
+            .step(&krb_error(
+                KDC_ERR_PREAUTH_REQUIRED,
+                Some(method_data(true, None)),
+            ))
             .expect("step 25"),
     );
     let padata = padata_of(&data);
@@ -390,8 +426,8 @@ fn preauth_failed_before_preauth_retries_without_informational_padata() {
     assert_eq!(count(&padata, PA_REQ_ENC_PA_REP), 0);
     assert_eq!(count(&padata, PA_AS_FRESHNESS), 0);
 
-    match exchange.step(&krb_error(24, None)) {
-        Err(Krb5Error::KdcError(e)) => assert_eq!(e.error_code, 24),
+    match exchange.step(&krb_error(KDC_ERR_PREAUTH_FAILED, None)) {
+        Err(Krb5Error::KdcError(e)) => assert_eq!(e.error_code, KDC_ERR_PREAUTH_FAILED),
         other => panic!("expected KdcError(24), got: {other:?}"),
     }
 }
@@ -438,7 +474,10 @@ fn as_rep_enc_pa_rep_over_wrong_request_bytes_is_rejected() {
     let initial = unwrap_send(exchange.step(&[]).expect("initial step"));
     let req = unwrap_send(
         exchange
-            .step(&krb_error(25, Some(method_data(true, None))))
+            .step(&krb_error(
+                KDC_ERR_PREAUTH_REQUIRED,
+                Some(method_data(true, None)),
+            ))
             .expect("step"),
     );
     match exchange.step(&build_as_rep(&req, true, EncPaRep::OverBytes(initial), 18)) {
@@ -520,9 +559,9 @@ fn preauth_failed_exhaustion_surfaces_kdc_error_24() {
     run_to_preauth_req(&mut exchange);
     // KDC rejects the PA-ENC-TIMESTAMP (wrong password) and re-offers the
     // same method data; type 2 is now in the failed-mechanism list.
-    let err = krb_error(24, Some(method_data(true, None)));
+    let err = krb_error(KDC_ERR_PREAUTH_FAILED, Some(method_data(true, None)));
     match exchange.step(&err) {
-        Err(Krb5Error::KdcError(e)) => assert_eq!(e.error_code, 24),
+        Err(Krb5Error::KdcError(e)) => assert_eq!(e.error_code, KDC_ERR_PREAUTH_FAILED),
         other => panic!("expected KdcError(24), got: {other:?}"),
     }
 }
@@ -552,7 +591,7 @@ fn preauth_required_with_no_supported_mech_is_preauth_failed() {
     let md = rasn::der::encode(&padata).expect("encode METHOD-DATA");
     let mut exchange = new_exchange();
     unwrap_send(exchange.step(&[]).expect("initial step"));
-    match exchange.step(&krb_error(25, Some(md))) {
+    match exchange.step(&krb_error(KDC_ERR_PREAUTH_REQUIRED, Some(md))) {
         Err(Krb5Error::PreauthFailed) => {}
         other => panic!("expected PreauthFailed, got: {other:?}"),
     }
