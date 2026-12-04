@@ -118,10 +118,7 @@ struct Run {
 
 impl Run {
     fn code(&self) -> i32 {
-        match &self.result {
-            Err(Krb5Error::KdcError(m)) => m.error_code,
-            other => panic!("expected a KDC error, got {other:?}"),
-        }
+        common::krb_error::kdc_code_of(&self.result)
     }
 
     fn crypto_error(&self) -> String {
