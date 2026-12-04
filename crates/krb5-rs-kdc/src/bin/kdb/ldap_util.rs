@@ -655,7 +655,7 @@ fn realm_dn(
 }
 
 /// Parse policy options; the one other argument is the policy name.
-fn policy_args(args: &[String], base: i32, ctx: &str) -> (String, TicketOptions) {
+fn policy_args(args: &[String], base: i32) -> (String, TicketOptions) {
     let mut name = None;
     let mut t = TicketOptions::default();
     let mut i = 0;
@@ -676,7 +676,6 @@ fn policy_args(args: &[String], base: i32, ctx: &str) -> (String, TicketOptions)
         }
         i += 1;
     }
-    let _ = ctx;
     (name.unwrap_or_else(|| usage()), t)
 }
 
@@ -685,7 +684,7 @@ fn create_policy(args: &[String], lcfg: &LdapConfig, realm: &str) {
     if args.is_empty() || args.len() > 15 {
         usage();
     }
-    let (name, t) = policy_args(args, 0, "creating policy object");
+    let (name, t) = policy_args(args, 0);
     let rt = runtime();
     let util = connect(&rt, lcfg);
     let info = realm_dn(&rt, &util, realm);
@@ -725,7 +724,7 @@ fn modify_policy(args: &[String], lcfg: &LdapConfig, realm: &str) {
     let old = rt
         .block_on(util.read_tkt_policy(&info.params.realm_dn, &name))
         .unwrap_or_else(|e| fail(format!("{e} while reading information of policy '{name}'")));
-    let (_, t) = policy_args(args, old.tkt_flags.unwrap_or(0), "modifying policy object");
+    let (_, t) = policy_args(args, old.tkt_flags.unwrap_or(0));
     let p = TicketPolicy {
         name,
         max_life: t.max_life,
