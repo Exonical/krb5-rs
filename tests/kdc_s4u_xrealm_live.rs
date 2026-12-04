@@ -31,6 +31,7 @@ use tokio::net::{TcpListener, UdpSocket};
 #[path = "common/mod.rs"]
 mod common;
 use common::kdc::container_cli;
+use common::krb_error::kdc_code_of;
 
 const OTHER_CONTAINER: &str = "krb5-rs-kdc-other-1";
 const REALM: &str = "TEST.REALM";
@@ -374,13 +375,6 @@ fn login_client_service() -> Credential {
     ex.credential().expect("TGT").clone()
 }
 
-fn kdc_code(r: &Result<Credential, Krb5Error>) -> i32 {
-    match r {
-        Err(Krb5Error::KdcError(m)) => m.error_code,
-        other => panic!("expected KDC error, got {other:?}"),
-    }
-}
-
 #[test]
 #[ignore = "requires podman + both compose containers"]
 fn cross_realm_s4u2self_enterprise_request_is_unknown_to_mit_db_for_both_clients() {
@@ -392,7 +386,7 @@ fn cross_realm_s4u2self_enterprise_request_is_unknown_to_mit_db_for_both_clients
         OTHER_REALM,
         TgsOptions::default(),
     ));
-    assert_eq!(kdc_code(&r), 7, "{r:?}");
+    assert_eq!(kdc_code_of(&r), 7, "{r:?}");
     let log = other_kdc_log();
     let ours = &log[before.min(log.len())..];
     let enterprise = format!("HTTP\\/xs4uc.test.realm\\@{REALM}@{OTHER_REALM}");
@@ -439,7 +433,7 @@ fn our_client_follows_cross_realm_s4u2proxy_into_mit() {
     ));
     // As with MIT's kvno -P above: MIT gets the final request with our
     // proxy TGT and refuses at its policy stage, having no RBCD lists.
-    assert_eq!(kdc_code(&r), 13, "{r:?}");
+    assert_eq!(kdc_code_of(&r), 13, "{r:?}");
     let log = other_kdc_log();
     let log = &log[before.min(log.len())..];
     assert!(
