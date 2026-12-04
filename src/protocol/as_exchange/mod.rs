@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use crate::crypto::{find_etype, key_usage};
 use crate::types::{
     AsRep, Checksum, EncryptionKey, KdcOptions, KdcRep, KdcReq, KdcReqBody, KerberosFlags,
-    KerberosTime, PaData, PaDataType, PrincipalName, TicketFlags,
+    KerberosTime, NameType, PaData, PaDataType, PrincipalName, TicketFlags,
 };
 use crate::Krb5Error;
 
@@ -715,7 +715,7 @@ impl AsExchange {
             // client referral to the realm of the error's client.
             KDC_ERR_WRONG_REALM | KDC_ERR_C_PRINCIPAL_UNKNOWN
                 if (self.config.kdc_options.contains(KdcOptions::CANONICALIZE)
-                    || self.config.client.name_type == 10)
+                    || self.config.client.name_type == NameType::Enterprise as i32)
                     && krb_error.cname.is_some()
                     && krb_error
                         .crealm

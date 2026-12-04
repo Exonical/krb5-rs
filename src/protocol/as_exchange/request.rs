@@ -4,10 +4,7 @@ use super::*;
 
 /// `KRB5_PADATA_S4U_X509_USER`.
 const PA_S4U_X509_USER: i32 = 130;
-use crate::types::is_anonymous_name;
-
-/// `KRB5_NT_WELLKNOWN`.
-const NT_WELLKNOWN: i32 = 11;
+use crate::types::{is_anonymous_name, NameType};
 
 impl AsExchange {
     /// Build an AS-REQ message. Returns (DER bytes, request body for validation).
@@ -74,7 +71,7 @@ impl AsExchange {
         let anonymous = is_anonymous_name(&self.config.client);
         let mut cname = self.config.client.clone();
         if anonymous {
-            cname.name_type = NT_WELLKNOWN;
+            cname.name_type = NameType::Wellknown as i32;
         }
         let req_body = KdcReqBody {
             kdc_options: {

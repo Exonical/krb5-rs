@@ -36,8 +36,6 @@ const KEYUSAGE_APP_DATA_CKSUM: i32 = 17;
 pub(crate) const KEYUSAGE_S4U_REQUEST: i32 = 26;
 /// `KRB5_KEYUSAGE_PA_S4U_X509_USER_REPLY`.
 pub(crate) const KEYUSAGE_S4U_REPLY: i32 = 27;
-/// `CKSUMTYPE_HMAC_MD5_ARCFOUR`.
-pub(crate) const CKSUMTYPE_HMAC_MD5: i32 = -138;
 
 fn text(g: &rasn::types::GeneralString) -> String {
     String::from_utf8_lossy(g.as_bytes()).to_string()
@@ -80,7 +78,7 @@ pub(super) struct EvidenceTicket {
 }
 
 fn raw_checksum(cksum_type: i32, key: &EncryptionKey, usage: i32, data: &[u8]) -> Option<Vec<u8>> {
-    if cksum_type == CKSUMTYPE_HMAC_MD5 {
+    if cksum_type == CksumType::HmacMd5 as i32 {
         return hmac_md5_checksum(key.key_bytes(), usage, data)
             .ok()
             .map(|c| c.to_vec());
@@ -785,7 +783,7 @@ mod tests {
             user_name: user.clone(),
             user_realm: gs("R"),
             cksum: Checksum {
-                cksumtype: CKSUMTYPE_HMAC_MD5,
+                cksumtype: CksumType::HmacMd5 as i32,
                 checksum: sum.to_vec().into(),
             },
             auth_package: gs("Kerberos"),
