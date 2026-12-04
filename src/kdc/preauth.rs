@@ -181,10 +181,11 @@ pub(crate) fn enc_pa_rep_padata(
     reply_key: &EncryptionKey,
     raw_request: &[u8],
 ) -> Result<Vec<PaData>, KdcError> {
-    let profile = find_etype(reply_key.keytype).map_err(|_| KdcError::generic("NO_ETYPE"))?;
+    let profile =
+        find_etype(reply_key.keytype).map_err(|e| KdcError::generic_from("NO_ETYPE", e))?;
     let checksum = profile
         .checksum(reply_key.key_bytes(), key_usage::AS_REQ, raw_request)
-        .map_err(|_| KdcError::generic("CHECKSUM_FAILED"))?;
+        .map_err(|e| KdcError::generic_from("CHECKSUM_FAILED", e))?;
     let der = rasn::der::encode(&Checksum {
         cksumtype: profile.checksum_type(),
         checksum: OctetString::from(checksum),
@@ -281,14 +282,14 @@ pub(crate) fn encrypted_challenge_padata(
         pausec: Some(i32::try_from(now.timestamp_subsec_micros()).unwrap_or(0)),
     };
     let profile = find_etype(kdc_challenge_key.keytype)
-        .map_err(|_| KdcError::generic("ENC_CHALLENGE_RETURN"))?;
+        .map_err(|e| KdcError::generic_from("ENC_CHALLENGE_RETURN", e))?;
     let cipher = profile
         .encrypt(
             kdc_challenge_key.key_bytes(),
             key_usage::ENC_CHALLENGE_KDC,
             &rasn::der::encode(&ts)?,
         )
-        .map_err(|_| KdcError::generic("ENC_CHALLENGE_RETURN"))?;
+        .map_err(|e| KdcError::generic_from("ENC_CHALLENGE_RETURN", e))?;
     let enc = EncryptedData {
         etype: kdc_challenge_key.keytype,
         kvno: None,

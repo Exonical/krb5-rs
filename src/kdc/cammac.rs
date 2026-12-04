@@ -14,10 +14,10 @@ use crate::types::{find_authdata, Cammac, VerifierMac, KEYUSAGE_CAMMAC};
 pub(crate) use crate::types::{AD_AUTH_INDICATOR, AD_CAMMAC};
 
 fn checksum(key: &EncryptionKey, data: &[u8]) -> Result<Checksum, KdcError> {
-    let profile = find_etype(key.keytype).map_err(|_| KdcError::generic("CAMMAC"))?;
+    let profile = find_etype(key.keytype).map_err(|e| KdcError::generic_from("CAMMAC", e))?;
     let mac = profile
         .checksum(key.key_bytes(), KEYUSAGE_CAMMAC, data)
-        .map_err(|_| KdcError::generic("CAMMAC"))?;
+        .map_err(|e| KdcError::generic_from("CAMMAC", e))?;
     Ok(Checksum {
         cksumtype: profile.checksum_type(),
         checksum: mac.into(),

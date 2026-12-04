@@ -13,6 +13,10 @@ use krb5_rs::sam2::{Sam2Prompt, Sam2Responder, PA_SAM_RESPONSE_2};
 use krb5_rs::types::*;
 use krb5_rs::Krb5Error;
 
+#[path = "common/mod.rs"]
+mod common;
+use common::krb_error::try_kdc_code;
+
 const REALM: &str = "EXAMPLE.COM";
 const PW: &str = "the-real-password";
 
@@ -152,13 +156,6 @@ fn securid_kdc(ace: Arc<dyn AceServer>) -> Kdc<MemoryStore> {
         .build()
 }
 
-fn kdc_code(e: &Krb5Error) -> Option<i32> {
-    match e {
-        Krb5Error::KdcError(m) => Some(m.error_code),
-        _ => None,
-    }
-}
-
 #[tokio::test]
 async fn grail_login_gets_hardware_authenticated_ticket() {
     let kdc = grail_kdc(&["GRAIL"]);
@@ -181,7 +178,7 @@ async fn grail_wrong_answer_is_refused() {
     let e = run(&kdc, Some(responder(&prompts, |_| Some("x1".into()))))
         .await
         .expect_err("wrong SAD");
-    assert_eq!(kdc_code(&e), Some(24), "{e:?}");
+    assert_eq!(try_kdc_code(&e), Some(24), "{e:?}");
 }
 
 #[tokio::test]
@@ -237,7 +234,7 @@ async fn securid_access_denied() {
     let e = run(&kdc, Some(responder(&prompts, |_| Some("000000".into()))))
         .await
         .expect_err("denied");
-    assert_eq!(kdc_code(&e), Some(24), "{e:?}");
+    assert_eq!(try_kdc_code(&e), Some(24), "{e:?}");
 }
 
 #[tokio::test]
@@ -250,7 +247,7 @@ async fn securid_next_code_is_preauth_required_without_a_challenge() {
     let e = run(&kdc, Some(responder(&prompts, |_| Some("next".into()))))
         .await
         .expect_err("next code");
-    assert_eq!(kdc_code(&e), Some(25), "{e:?}");
+    assert_eq!(try_kdc_code(&e), Some(25), "{e:?}");
     // The session can't be resumed, so it is closed (MIT leaks it).
     assert_eq!(
         ace.log.lock().unwrap().last().map(String::as_str),
@@ -268,7 +265,7 @@ async fn securid_sessions_are_closed_on_every_outcome() {
         let e = run(&kdc, Some(responder(&prompts, move |_| Some(pc.clone()))))
             .await
             .expect_err(passcode);
-        assert_eq!(kdc_code(&e), Some(code), "{passcode}: {e:?}");
+        assert_eq!(try_kdc_code(&e), Some(code), "{passcode}: {e:?}");
         let log = ace.log.lock().unwrap();
         let opened = log.iter().filter(|l| *l == "init").count();
         let closed = log.iter().filter(|l| l.starts_with("close")).count();

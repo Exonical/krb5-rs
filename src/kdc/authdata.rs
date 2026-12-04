@@ -161,7 +161,9 @@ impl<S: PrincipalStore> super::Kdc<S> {
         }
         let req = ad();
         for m in &self.kdcauthdata {
-            let _ = m.handle(&req, part);
+            if let Err(code) = m.handle(&req, part) {
+                tracing::warn!(module = m.name(), code, "kdcauthdata module failed");
+            }
         }
     }
 
@@ -171,7 +173,10 @@ impl<S: PrincipalStore> super::Kdc<S> {
         match self.store.issue_pac(req) {
             Ok(()) => Ok(()),
             Err(e) if matches!(e.kind(), super::StoreErrorKind::Unsupported) => Ok(()),
-            Err(_) => Err(KdcError::generic("HANDLE_AUTHDATA")),
+            Err(e) => Err(KdcError::generic_from(
+                "HANDLE_AUTHDATA",
+                format_args!("{:?}: {e}", e.kind()),
+            )),
         }
     }
 
@@ -372,7 +377,7 @@ fn decrypt_request_authdata(
     let plain = try_key(session, TGS_REQ_AD_SESSKEY)
         .or_else(|| subkey.and_then(|k| try_key(k, TGS_REQ_AD_SUBKEY)))
         .ok_or_else(|| KdcError::new(KRB_AP_ERR_BAD_INTEGRITY, STATUS))?;
-    rasn::der::decode(&plain).map_err(|_| KdcError::generic(STATUS))
+    rasn::der::decode(&plain).map_err(|e| KdcError::generic_from(STATUS, e))
 }
 
 #[cfg(test)]

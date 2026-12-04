@@ -26,7 +26,7 @@ impl AuthContext {
             .clone()
             .or_else(|| self.key.clone())
             .ok_or(Krb5Error::ReplyValidation("no key"))?;
-        let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(key.keytype)?;
         let body = KrbSafeBody {
             user_data: OctetString::from(user_data.to_vec()),
             timestamp: ts,
@@ -42,36 +42,29 @@ impl AuthContext {
         };
         let mut safe = KrbSafe {
             pvno: 5,
-            msg_type: 20,
+            msg_type: MessageType::KrbSafe as i32,
             safe_body: body,
             cksum: zero.clone(),
         };
         let zerosafe_der = rasn::der::encode(&safe)?;
-        let sum = profile
-            .checksum(key.key_bytes(), key_usage::KRB_SAFE_CKSUM, &zerosafe_der)
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let sum = profile.checksum(key.key_bytes(), key_usage::KRB_SAFE_CKSUM, &zerosafe_der)?;
         safe.cksum = Checksum {
             cksumtype: profile.checksum_type(),
             checksum: OctetString::from(sum),
         };
         let der = rasn::der::encode(&safe)?;
         self.check_replay(None, safe.cksum.checksum.to_vec())?;
-        if self
-            .flags
-            .intersects(AuthContextFlags::DO_SEQUENCE | AuthContextFlags::RET_SEQUENCE)
-        {
-            self.local_seq = self.local_seq.wrapping_add(1);
-        }
+        self.bump_local_seq();
         Ok((der, self.ret_rdata(ts, usec, seq)))
     }
 
     /// Read and verify a KRB-SAFE message (rd_safe.c:43-178).
     pub fn rd_safe(&mut self, msg: &[u8]) -> Result<(Vec<u8>, ReplayData), Krb5Error> {
-        if msg.first() != Some(&0x74) {
+        if msg.first() != Some(&KRB_SAFE_TAG) {
             return Err(ApError::MsgType.into());
         }
         let safe: KrbSafe = rasn::der::decode(msg).map_err(|_| Krb5Error::Ap(ApError::MsgType))?;
-        if safe.pvno != 5 || safe.msg_type != 20 {
+        if safe.pvno != 5 || safe.msg_type != MessageType::KrbSafe as i32 {
             return Err(ApError::MsgType.into());
         }
         let profile = match find_cksumtype(safe.cksum.cksumtype) {
@@ -161,7 +154,7 @@ impl AuthContext {
             .clone()
             .or_else(|| self.key.clone())
             .ok_or(Krb5Error::ReplyValidation("no key"))?;
-        let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(key.keytype)?;
         let encpart = EncKrbPrivPart {
             user_data: OctetString::from(user_data.to_vec()),
             timestamp: ts,
@@ -179,11 +172,10 @@ impl AuthContext {
                 state,
             ),
             None => profile.encrypt(key.key_bytes(), key_usage::KRB_PRIV_ENCPART, &der),
-        }
-        .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        }?;
         let privmsg = KrbPriv {
             pvno: 5,
-            msg_type: 21,
+            msg_type: MessageType::KrbPriv as i32,
             enc_part: EncryptedData {
                 etype: key.keytype,
                 kvno: None,
@@ -191,30 +183,19 @@ impl AuthContext {
             },
         };
         let out = rasn::der::encode(&privmsg)?;
-        // Tag = trailing checksum-length bytes of ciphertext (rc_base.c:147).
-        let tag_len = profile
-            .checksum(key.key_bytes(), 0, &[])
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?
-            .len();
-        let tag = privmsg.enc_part.cipher[privmsg.enc_part.cipher.len() - tag_len..].to_vec();
-        self.check_replay(None, tag)?;
-        if self
-            .flags
-            .intersects(AuthContextFlags::DO_SEQUENCE | AuthContextFlags::RET_SEQUENCE)
-        {
-            self.local_seq = self.local_seq.wrapping_add(1);
-        }
+        self.check_replay(None, replay_tag(profile, &privmsg.enc_part.cipher))?;
+        self.bump_local_seq();
         Ok((out, self.ret_rdata(ts, usec, seq)))
     }
 
     /// Read and verify a KRB-PRIV message (rd_priv.c:88-150).
     pub fn rd_priv(&mut self, msg: &[u8]) -> Result<(Vec<u8>, ReplayData), Krb5Error> {
-        if msg.first() != Some(&0x75) {
+        if msg.first() != Some(&KRB_PRIV_TAG) {
             return Err(ApError::MsgType.into());
         }
         let privmsg: KrbPriv =
             rasn::der::decode(msg).map_err(|_| Krb5Error::Ap(ApError::MsgType))?;
-        if privmsg.pvno != 5 || privmsg.msg_type != 21 {
+        if privmsg.pvno != 5 || privmsg.msg_type != MessageType::KrbPriv as i32 {
             return Err(ApError::MsgType.into());
         }
         let key = self
@@ -222,8 +203,7 @@ impl AuthContext {
             .clone()
             .or_else(|| self.key.clone())
             .ok_or(Krb5Error::ReplyValidation("no key"))?;
-        let profile =
-            find_etype(privmsg.enc_part.etype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(privmsg.enc_part.etype)?;
         let cipher = &privmsg.enc_part.cipher;
         let plain = match self.cstate.as_mut() {
             Some(state) => profile.decrypt_with_state(
@@ -238,12 +218,7 @@ impl AuthContext {
         let encpart: EncKrbPrivPart =
             rasn::der::decode(&plain).map_err(|_| Krb5Error::Ap(ApError::BadIntegrity))?;
         self.check_addrs(Some(&encpart.s_address), encpart.r_address.as_ref())?;
-        let tag_len = profile
-            .checksum(key.key_bytes(), 0, &[])
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?
-            .len();
-        let tag = privmsg.enc_part.cipher[privmsg.enc_part.cipher.len() - tag_len..].to_vec();
-        self.check_replay(encpart.timestamp, tag)?;
+        self.check_replay(encpart.timestamp, replay_tag(profile, cipher))?;
         if self.flags.contains(AuthContextFlags::DO_SEQUENCE) {
             if !self.check_seqnum(encpart.seq_number.unwrap_or(0)) {
                 return Err(ApError::BadOrder.into());

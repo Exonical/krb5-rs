@@ -9,13 +9,12 @@ use krb5_rs::ccache::{
     Ccache, MemoryCcache,
 };
 use krb5_rs::client::{
-    canonicalize_hostname, vfy::resolve_keytab, CanonHost, CredsRequest, GcOptions,
-    HostCanonicalization, KerberosClient,
+    vfy::resolve_keytab, CredsRequest, GcOptions, HostCanonicalization, KerberosClient,
 };
 use krb5_rs::protocol::Credential;
 use krb5_rs::transport::LocatedTransport;
 use krb5_rs::types::{PrincipalName, Ticket};
-use krb5_rs_clients::{krb5_message, progname, Getopt};
+use krb5_rs_clients::{krb5_message, progname, sname_to_principal_with, Getopt};
 
 const SHOPTS: &str = "uCc:e:hk:qPS:I:U:F:";
 
@@ -194,26 +193,6 @@ fn parse_name(
     parse_principal(s, defrealm)
 }
 
-/// `krb5_sname_to_principal(host, sname, KRB5_NT_SRV_HST)` (sn2princ.c).
-fn sname_to_principal(
-    rt: &tokio::runtime::Runtime,
-    profile: &krb5_rs::profile::Profile,
-    canon: &HostCanonicalization,
-    host: &str,
-    sname: &str,
-) -> (PrincipalName, String) {
-    if canon.dns_canonicalize_hostname == CanonHost::Fallback {
-        return (PrincipalName::new_srv_hst(sname, host), String::new());
-    }
-    let use_dns = canon.dns_canonicalize_hostname == CanonHost::True;
-    let h = rt.block_on(canonicalize_hostname(canon, host, use_dns));
-    let realm = krb5_rs::locate::host_realm(profile, &h)
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    (PrincipalName::new_srv_hst(sname, &h), realm)
-}
-
 /// `krb5_server_decrypt_ticket_keytab` (srv_dec_tkt.c:74-131): try every
 /// entry with the ticket's enctype.
 fn keytab_decrypts(
@@ -255,7 +234,13 @@ struct Ctx<'a> {
 
 fn kvno(o: &Opts, cx: &Ctx, ccache: &mut AnyCcache, name: &str) -> Option<Credential> {
     let server = match &o.sname {
-        Some(s) => Some(sname_to_principal(cx.rt, cx.profile, &cx.canon, name, s)),
+        Some(s) => Some(sname_to_principal_with(
+            cx.rt,
+            cx.profile,
+            &cx.canon,
+            Some(name),
+            s,
+        )),
         None => parse_principal(name, cx.defrealm.as_deref()),
     };
     let Some((mut server, srealm)) = server else {

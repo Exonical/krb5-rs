@@ -342,26 +342,12 @@ impl Krb5Acceptor {
         let mut client_cbt = false;
         if let Some(ad) = &auth.authorization_data {
             for el in ad {
-                let inner: &[AuthorizationDataElement] = if el.ad_type == 1 {
-                    match rasn::der::decode::<Vec<AuthorizationDataElement>>(&el.ad_data) {
-                        Ok(v) => {
-                            if v.iter().any(|e| {
-                                e.ad_type == AD_AP_OPTIONS
-                                    && e.ad_data.as_ref() == AP_OPTIONS_CBT.to_le_bytes()
-                            }) {
-                                client_cbt = true;
-                            }
-                            continue;
-                        }
-                        Err(_) => continue,
+                if el.ad_type == AD_IF_RELEVANT {
+                    if let Ok(v) = rasn::der::decode::<Vec<AuthorizationDataElement>>(&el.ad_data) {
+                        client_cbt |= v.iter().any(AuthorizationDataElement::is_cbt_ap_option);
                     }
                 } else {
-                    std::slice::from_ref(el)
-                };
-                if inner.iter().any(|e| {
-                    e.ad_type == AD_AP_OPTIONS && e.ad_data.as_ref() == AP_OPTIONS_CBT.to_le_bytes()
-                }) {
-                    client_cbt = true;
+                    client_cbt |= el.is_cbt_ap_option();
                 }
             }
         }

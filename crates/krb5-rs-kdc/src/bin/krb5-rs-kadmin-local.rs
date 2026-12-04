@@ -16,7 +16,10 @@ fn main() {
         let mut call =
             kadmind::local_call(p.realm, p.db_args, p.master_password, p.keysalts, p.client)?;
         Handle::local(Box::new(move |proc_, args| {
-            call(proc_, args).map_err(|_| Error::Kadm5(code::RPC_ERROR))
+            call(proc_, args).map_err(|stat| {
+                tracing::debug!(?stat, proc_, "kadm5 local call rejected");
+                Error::Kadm5(code::RPC_ERROR)
+            })
         }))
         .map_err(|e| e.to_string())
     }));

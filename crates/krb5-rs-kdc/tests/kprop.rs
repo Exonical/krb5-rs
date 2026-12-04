@@ -10,31 +10,18 @@ use std::time::{Duration, Instant, SystemTime};
 
 use krb5_rs::kdc::kdb::kprop::{local_hostname, HostCanon};
 use krb5_rs::profile::Profile;
+use tempfile::TempDir;
 
 const LIBDEFAULTS: &str = "[libdefaults]\n dns_canonicalize_hostname = false\n";
 
 const REALM: &str = "KPROP.TEST";
 const MASTER: &str = "master-password\nmaster-password\n";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> TempDir {
-        let dir = std::env::temp_dir().join(format!("krb5rs_kprop_{}_{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        TempDir(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("krb5rs_kprop_{tag}_"))
+        .tempdir()
+        .expect("temp dir")
 }
 
 struct Proc(Child);
@@ -59,16 +46,16 @@ fn slash(p: &Path) -> String {
 
 /// A klmdb realm under `dir/name`; primary and replica share the stash.
 fn write_conf(dir: &TempDir, name: &str) -> PathBuf {
-    let db = dir.path(name);
+    let db = dir.path().join(name);
     std::fs::create_dir_all(&db).expect("db dir");
-    let conf = dir.path(&format!("{name}.conf"));
+    let conf = dir.path().join(format!("{name}.conf"));
     std::fs::write(
         &conf,
         format!(
             "[realms]\n {REALM} = {{\n  database_name = {}\n  key_stash_file = {}\n  \
              supported_enctypes = aes256-cts-hmac-sha1-96:normal\n }}\n",
             slash(&db.join("principal")),
-            slash(&dir.path("stash")),
+            slash(&dir.path().join("stash")),
         ),
     )
     .expect("kdc.conf");
@@ -115,12 +102,12 @@ struct Realm {
 }
 
 fn realm(tag: &str) -> Realm {
-    let dir = TempDir::new(tag);
+    let dir = temp_dir(tag);
     let canon = HostCanon::from_profile(&Profile::parse(LIBDEFAULTS).expect("profile"));
     let host = canon.candidates(&local_hostname().expect("hostname"))[0].clone();
     let primary = write_conf(&dir, "primary");
     let replica = write_conf(&dir, "replica");
-    let keytab = dir.path("krb5.keytab");
+    let keytab = dir.path().join("krb5.keytab");
     let host_princ = format!("host/{host}");
     kdb_ok(&primary, &["create", "-s"], MASTER);
     kdb_ok(&primary, &["addprinc", "alice"], "alice-password\n");
@@ -130,7 +117,7 @@ fn realm(tag: &str) -> Realm {
         &["ktadd", "-k", &keytab.to_string_lossy(), &host_princ],
         "",
     );
-    let dump = dir.path("replica_datatrans");
+    let dump = dir.path().join("replica_datatrans");
     kdb_ok(&primary, &["dump", &dump.to_string_lossy()], "");
 
     let port = free_port();
@@ -150,7 +137,7 @@ fn realm(tag: &str) -> Realm {
         assert!(Instant::now() < deadline, "krb5-rs-kdc did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let krb5 = dir.path("krb5.conf");
+    let krb5 = dir.path().join("krb5.conf");
     std::fs::write(
         &krb5,
         format!(
@@ -172,14 +159,14 @@ fn realm(tag: &str) -> Realm {
 
 /// `krb5-rs-kpropd -D -t` on a fresh port, once it printed `ready`.
 fn kpropd(r: &Realm, acl: &str) -> (Proc, u16) {
-    let acl_file = r.dir.path("kpropd.acl");
+    let acl_file = r.dir.path().join("kpropd.acl");
     std::fs::write(&acl_file, acl).expect("acl");
     let port = free_port();
     let mut child = Command::new(env!("CARGO_BIN_EXE_krb5-rs-kpropd"))
         .args(["-D", "-t", "-P", &port.to_string(), "-r", REALM])
         .args(["-s", &r.keytab.to_string_lossy()])
         .args(["-a", &acl_file.to_string_lossy()])
-        .args(["-f", &r.dir.path("from_master").to_string_lossy()])
+        .args(["-f", &r.dir.path().join("from_master").to_string_lossy()])
         .args(["-p", env!("CARGO_BIN_EXE_krb5-rs-kdb")])
         .env("KRB5_KDC_PROFILE", &r.replica)
         .env("KRB5_CONFIG", &r.krb5)
@@ -255,13 +242,14 @@ fn kprop_pushes_the_dump_and_kpropd_loads_it() {
     let (ok, err) = finish(daemon);
     assert!(ok, "kpropd: {err}");
     assert_eq!(
-        std::fs::read(r.dir.path("from_master")).expect("from_master"),
+        std::fs::read(r.dir.path().join("from_master")).expect("from_master"),
         std::fs::read(&r.dump).expect("dump"),
     );
-    assert!(!r.dir.path("from_master.temp").exists());
+    assert!(!r.dir.path().join("from_master.temp").exists());
     let last_prop = r
         .dir
-        .path(&format!("replica_datatrans.{}.last_prop", r.host));
+        .path()
+        .join(format!("replica_datatrans.{}.last_prop", r.host));
     assert_eq!(std::fs::read(last_prop).expect("last_prop"), b"\0");
     let princ = kdb_ok(&r.replica, &["getprinc", "alice"], "");
     assert!(princ.contains(&format!("alice@{REALM}")), "{princ}");
@@ -285,7 +273,7 @@ fn kpropd_rejects_a_principal_missing_from_the_acl() {
         )),
         "{err}"
     );
-    assert!(!r.dir.path("from_master").exists());
+    assert!(!r.dir.path().join("from_master").exists());
     assert!(!kdb(&r.replica, &["getprinc", "alice"], "").status.success());
 }
 
@@ -294,7 +282,7 @@ fn kprop_refuses_a_dump_newer_than_its_dump_ok_stamp() {
     let r = realm("stale");
     let ok = std::fs::File::options()
         .write(true)
-        .open(r.dir.path("replica_datatrans.dump_ok"))
+        .open(r.dir.path().join("replica_datatrans.dump_ok"))
         .expect("dump_ok");
     ok.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
         .expect("set mtime");
@@ -337,15 +325,15 @@ fn wait_gone(pid: libc::pid_t) {
 #[test]
 fn kpropd_daemonizes_unless_dash_d() {
     let r = realm("daemon");
-    let acl_file = r.dir.path("kpropd.acl");
+    let acl_file = r.dir.path().join("kpropd.acl");
     std::fs::write(&acl_file, format!("host/{}@{REALM}\n", r.host)).expect("acl");
-    let pid_file = r.dir.path("kpropd.pid");
+    let pid_file = r.dir.path().join("kpropd.pid");
     let port = free_port();
     let out = Command::new(env!("CARGO_BIN_EXE_krb5-rs-kpropd"))
         .args(["-t", "-P", &port.to_string(), "-r", REALM])
         .args(["-s", &r.keytab.to_string_lossy()])
         .args(["-a", &acl_file.to_string_lossy()])
-        .args(["-f", &r.dir.path("from_master").to_string_lossy()])
+        .args(["-f", &r.dir.path().join("from_master").to_string_lossy()])
         .args(["-p", env!("CARGO_BIN_EXE_krb5-rs-kdb")])
         .arg(format!("--pid-file={}", pid_file.display()))
         .env("KRB5_KDC_PROFILE", &r.replica)
@@ -371,16 +359,16 @@ fn kpropd_daemonizes_unless_dash_d() {
 }
 
 fn kadmind_conf(dir: &TempDir, stash: &Path, port: u16) -> PathBuf {
-    let acl = dir.path("kadm5.acl");
+    let acl = dir.path().join("kadm5.acl");
     std::fs::write(&acl, format!("*/admin@{REALM} *\n")).expect("acl");
-    let conf = dir.path("kadmind.conf");
+    let conf = dir.path().join("kadmind.conf");
     std::fs::write(
         &conf,
         format!(
             "[realms]\n {REALM} = {{\n  database_name = {}\n  key_stash_file = {}\n  \
              acl_file = {}\n  kadmind_port = {port}\n  kpasswd_port = {}\n  \
              supported_enctypes = aes256-cts-hmac-sha1-96:normal\n }}\n",
-            slash(&dir.path("primary").join("principal")),
+            slash(&dir.path().join("primary").join("principal")),
             slash(stash),
             slash(&acl),
             free_port(),
@@ -401,12 +389,15 @@ fn kadmind(conf: &Path, pid_file: &Path) -> Output {
 
 #[test]
 fn kadmind_daemonizes_unless_nofork() {
-    let dir = TempDir::new("kadmind_daemon");
+    let dir = temp_dir("kadmind_daemon");
     kdb_ok(&write_conf(&dir, "primary"), &["create", "-s"], MASTER);
     let port = free_port();
-    let pid_file = dir.path("kadmind.pid");
+    let pid_file = dir.path().join("kadmind.pid");
 
-    let out = kadmind(&kadmind_conf(&dir, &dir.path("stash"), port), &pid_file);
+    let out = kadmind(
+        &kadmind_conf(&dir, &dir.path().join("stash"), port),
+        &pid_file,
+    );
     assert!(out.status.success(), "{}", text(&out));
     let pid = read_pid(&pid_file);
     assert!(alive(pid));
@@ -420,7 +411,7 @@ fn kadmind_daemonizes_unless_nofork() {
     wait_gone(pid);
 
     // Startup errors still reach the terminal before it detaches.
-    let missing = dir.path("missing-stash");
+    let missing = dir.path().join("missing-stash");
     let out = kadmind(&kadmind_conf(&dir, &missing, port), &pid_file);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(

@@ -261,6 +261,68 @@ pub fn libdefault_boolean(profile: &Profile, realm: &str, name: &str) -> Option<
     })
 }
 
+/// Command-line overrides of the gic libdefaults; `None` (or `false` for
+/// `canonicalize`) falls back to krb5.conf.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GicOverrides {
+    pub forwardable: Option<bool>,
+    pub proxiable: Option<bool>,
+    pub canonicalize: bool,
+    pub lifetime: Option<i32>,
+    pub renew_lifetime: Option<i32>,
+}
+
+/// The libdefaults half of `krb5_get_init_creds` option setup
+/// (get_in_tkt.c:896-1005): KDC options, ticket and renew lifetimes and
+/// `default_tkt_enctypes`. A malformed `ticket_lifetime` or
+/// `renew_lifetime` fails the call, as in MIT.
+pub fn apply_gic_libdefaults(
+    c: &mut krb5_rs::protocol::AsExchangeConfig,
+    profile: &Profile,
+    realm: &str,
+    o: &GicOverrides,
+) -> Result<(), String> {
+    use krb5_rs::types::{KdcOptions, KerberosFlags};
+    let (p, r) = (profile, realm);
+    let mut kopt = KdcOptions::empty();
+    if o.forwardable
+        .unwrap_or_else(|| libdefault_boolean(p, r, "forwardable").unwrap_or(false))
+    {
+        kopt |= KdcOptions::FORWARDABLE;
+    }
+    if o.proxiable
+        .unwrap_or_else(|| libdefault_boolean(p, r, "proxiable").unwrap_or(false))
+    {
+        kopt |= KdcOptions::PROXIABLE;
+    }
+    if o.canonicalize || libdefault_boolean(p, r, "canonicalize").unwrap_or(false) {
+        kopt |= KdcOptions::CANONICALIZE;
+    }
+    let deltat = |name: &str| -> Result<Option<i32>, String> {
+        libdefault_string(p, r, name)
+            .map(|s| krb5_rs::profile::string_to_deltat(&s).map_err(|e| e.to_string()))
+            .transpose()
+    };
+    let tkt_life = match o.lifetime {
+        Some(l) => l,
+        None => deltat("ticket_lifetime")?.unwrap_or(24 * 60 * 60),
+    };
+    let renew_life = match o.renew_lifetime {
+        Some(l) => l,
+        None => deltat("renew_lifetime")?.unwrap_or(0),
+    };
+    if renew_life > 0 {
+        kopt |= KdcOptions::RENEWABLE;
+    }
+    c.kdc_options = KerberosFlags::new(kopt);
+    c.tkt_lifetime = std::time::Duration::from_secs(u64::try_from(tkt_life).unwrap_or(0));
+    c.renew_lifetime = std::time::Duration::from_secs(u64::try_from(renew_life).unwrap_or(0));
+    if let Some(s) = libdefault_string(p, r, "default_tkt_enctypes") {
+        c.etypes = krb5_rs::crypto::parse_enctype_list(&s, &c.etypes);
+    }
+    Ok(())
+}
+
 /// `krb5_prompter_posix` (prompter.c): the prompt goes to stdout and the
 /// reply comes from stdin, with echo off only when stdin is a terminal;
 /// a newline follows the hidden reply either way.
@@ -286,10 +348,11 @@ pub fn prompt_password(prompt: &str) -> std::io::Result<String> {
 
 /// The `krb5_err.et` / `com_err` text for a library error.
 pub fn krb5_message(e: &krb5_rs::Krb5Error) -> String {
+    use krb5_rs::types::error_codes::{KDC_ERR_C_PRINCIPAL_UNKNOWN, KDC_ERR_S_PRINCIPAL_UNKNOWN};
     use krb5_rs::Krb5Error as E;
     match e {
         // get_in_tkt.c:1936-1946 and gc_via_tkt.c:202-214 name the principal.
-        E::KdcError(m) if m.error_code == 6 && m.cname.is_some() => {
+        E::KdcError(m) if m.error_code == KDC_ERR_C_PRINCIPAL_UNKNOWN && m.cname.is_some() => {
             let (Some(c), Some(r)) = (&m.cname, &m.crealm) else {
                 return "Client not found in Kerberos database".into();
             };
@@ -298,7 +361,7 @@ pub fn krb5_message(e: &krb5_rs::Krb5Error) -> String {
                 krb5_rs::ccache::unparse_name(c, &String::from_utf8_lossy(r.as_ref()))
             )
         }
-        E::KdcError(m) if m.error_code == 7 => format!(
+        E::KdcError(m) if m.error_code == KDC_ERR_S_PRINCIPAL_UNKNOWN => format!(
             "Server {} not found in Kerberos database",
             krb5_rs::ccache::unparse_name(&m.sname, &String::from_utf8_lossy(m.realm.as_ref()))
         ),
@@ -395,22 +458,34 @@ pub fn sname_to_principal(
     host: Option<&str>,
     sname: &str,
 ) -> (krb5_rs::types::PrincipalName, String) {
-    use krb5_rs::client::{canonicalize_hostname, CanonHost, HostCanonicalization};
+    let canon = krb5_rs::client::HostCanonicalization::from_profile(profile);
+    sname_to_principal_with(rt, profile, &canon, host, sname)
+}
+
+/// [`sname_to_principal`] with an already-loaded host canonicalization policy.
+pub fn sname_to_principal_with(
+    rt: &tokio::runtime::Runtime,
+    profile: &Profile,
+    canon: &krb5_rs::client::HostCanonicalization,
+    host: Option<&str>,
+    sname: &str,
+) -> (krb5_rs::types::PrincipalName, String) {
+    use krb5_rs::client::{canonicalize_hostname, split_trailer, CanonHost};
     let host = match host {
         Some(h) => h.to_string(),
         None => krb5_rs::kdc::kdb::kprop::local_hostname()
             .unwrap_or_else(|e| fail(e, "while generating service name", 1)),
     };
-    let canon = HostCanonicalization::from_profile(profile);
     if canon.dns_canonicalize_hostname == CanonHost::Fallback {
-        let h = host.to_ascii_lowercase();
+        let (hostonly, trailer) = split_trailer(&host);
+        let h = format!("{}{trailer}", hostonly.to_ascii_lowercase());
         return (
             krb5_rs::types::PrincipalName::new_srv_hst(sname, &h),
             String::new(),
         );
     }
     let use_dns = canon.dns_canonicalize_hostname == CanonHost::True;
-    let h = rt.block_on(canonicalize_hostname(&canon, &host, use_dns));
+    let h = rt.block_on(canonicalize_hostname(canon, &host, use_dns));
     let realm = krb5_rs::locate::host_realm(profile, &h)
         .into_iter()
         .next()
@@ -490,10 +565,84 @@ mod tests {
         assert_eq!(v, [('?', None)]);
     }
 
+    fn gic(conf: &str, o: &GicOverrides) -> Result<krb5_rs::protocol::AsExchangeConfig, String> {
+        let mut c = krb5_rs::protocol::AsExchangeConfig::new(
+            krb5_rs::types::PrincipalName::new_principal("u"),
+            "R",
+        );
+        apply_gic_libdefaults(&mut c, &Profile::parse(conf).unwrap(), "R", o)?;
+        Ok(c)
+    }
+
+    #[test]
+    fn gic_libdefaults_and_overrides() {
+        use krb5_rs::types::KdcOptions;
+        use std::time::Duration;
+        let conf =
+            "[libdefaults]\n forwardable = true\n ticket_lifetime = 10h\n renew_lifetime = 7d\n";
+        let c = gic(conf, &GicOverrides::default()).unwrap();
+        let k = *c.kdc_options;
+        assert!(k.contains(KdcOptions::FORWARDABLE | KdcOptions::RENEWABLE));
+        assert!(!k.contains(KdcOptions::PROXIABLE));
+        assert_eq!(c.tkt_lifetime, Duration::from_secs(10 * 3600));
+        assert_eq!(c.renew_lifetime, Duration::from_secs(7 * 86400));
+        let o = GicOverrides {
+            forwardable: Some(false),
+            proxiable: Some(true),
+            canonicalize: true,
+            lifetime: Some(60),
+            renew_lifetime: Some(0),
+        };
+        let c = gic(conf, &o).unwrap();
+        let k = *c.kdc_options;
+        assert_eq!(k, KdcOptions::PROXIABLE | KdcOptions::CANONICALIZE);
+        assert_eq!(c.tkt_lifetime, Duration::from_secs(60));
+        let c = gic("[libdefaults]\n", &GicOverrides::default()).unwrap();
+        assert_eq!(c.tkt_lifetime, Duration::from_secs(24 * 3600));
+        assert!(!c.kdc_options.contains(KdcOptions::RENEWABLE));
+    }
+
+    #[test]
+    fn gic_malformed_lifetime_fails() {
+        let o = GicOverrides::default();
+        assert!(gic("[libdefaults]\n ticket_lifetime = bogus\n", &o).is_err());
+        assert!(gic("[libdefaults]\n renew_lifetime = 7x\n", &o).is_err());
+        let o = GicOverrides {
+            renew_lifetime: Some(0),
+            ..o
+        };
+        assert!(gic("[libdefaults]\n renew_lifetime = 7x\n", &o).is_ok());
+    }
+
     #[test]
     fn etype_strings() {
         assert_eq!(etype_string(18), "aes256-cts-hmac-sha1-96");
         assert_eq!(etype_string(23), "DEPRECATED:arcfour-hmac");
         assert_eq!(etype_string(999), "etype 999");
+    }
+
+    #[test]
+    fn sname_to_principal_fallback_lowercases_host() {
+        let rt = runtime();
+        let profile = Profile::parse("").unwrap();
+        let canon = krb5_rs::client::HostCanonicalization::default();
+        let (p, realm) =
+            sname_to_principal_with(&rt, &profile, &canon, Some("FOO.Example.COM"), "host");
+        assert_eq!(
+            p,
+            krb5_rs::types::PrincipalName::new_srv_hst("host", "foo.example.com")
+        );
+        assert_eq!(realm, "");
+        let (p, _) = sname_to_principal_with(
+            &rt,
+            &profile,
+            &canon,
+            Some("FOO.Example.COM:Reporting"),
+            "host",
+        );
+        assert_eq!(
+            p,
+            krb5_rs::types::PrincipalName::new_srv_hst("host", "foo.example.com:Reporting")
+        );
     }
 }

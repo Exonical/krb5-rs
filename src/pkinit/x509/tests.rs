@@ -338,3 +338,76 @@ fn private_keys_load_from_pem_and_reject_encrypted_or_missing_ones() {
     let enc = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
     assert!(PrivateKey::from_pem(enc).is_err());
 }
+
+#[test]
+fn trust_store_loads_file_and_dir_specs() {
+    let p = pki(false);
+    let ts = now();
+    let crl = pki::crl_pem(&pki::issue_crl(
+        &p.ca,
+        &p.ca_key,
+        &[30],
+        ts - Duration::hours(1),
+        ts + Duration::days(1),
+    ));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, pki::certs_pem(&[&p.ca]) + &crl).expect("write ca");
+    std::fs::write(dir.path().join("crl.pem"), &crl).expect("write crl");
+    std::fs::create_dir(dir.path().join("subdir")).expect("subdir");
+
+    let mut store = TrustStore::default();
+    store
+        .load(&format!("FILE:{}", ca_path.display()), true)
+        .expect("FILE anchors");
+    assert_eq!((store.anchors.len(), store.crls.len()), (1, 1));
+
+    let dir_spec = format!("DIR:{}", dir.path().display());
+    let mut store = TrustStore::default();
+    store.load(&dir_spec, false).expect("DIR pool");
+    assert_eq!(
+        (
+            store.anchors.len(),
+            store.intermediates.len(),
+            store.crls.len()
+        ),
+        (0, 1, 2)
+    );
+
+    let mut store = TrustStore::default();
+    store.load_crls(&dir_spec).expect("DIR revoke");
+    assert_eq!((store.anchors.len(), store.crls.len()), (0, 2));
+}
+
+#[test]
+fn trust_store_rejects_unsupported_specs() {
+    let mut store = TrustStore::default();
+    assert_eq!(
+        store.load("PKCS11:module", true),
+        Err("PKCS11 identities are not supported".into())
+    );
+    assert_eq!(
+        store.load("nocolon", true),
+        Err("unsupported identity specification \"nocolon\"".into())
+    );
+    assert_eq!(
+        store.load("FOO:x", false),
+        Err("unsupported identity specification \"FOO:x\"".into())
+    );
+    assert_eq!(
+        store.load_crls("PKCS11:module"),
+        Err("unsupported revoke specification \"PKCS11:module\"".into())
+    );
+    assert_eq!(
+        store.load_crls("nocolon"),
+        Err("unsupported revoke specification \"nocolon\"".into())
+    );
+    let missing = tempfile::tempdir().expect("tempdir").path().join("missing");
+    let err = store
+        .load_crls(&format!("DIR:{}", missing.display()))
+        .expect_err("missing dir");
+    assert!(
+        err.starts_with(&format!("{}: ", missing.display())),
+        "{err}"
+    );
+}

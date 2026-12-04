@@ -2036,6 +2036,18 @@ async fn authoritative_state_reports_epoch_disabled_and_lockout() {
         .await;
     assert_eq!(lockout[0], "true", "unlock leaves a replicated tombstone");
 
+    run_sql(
+        &db.root(),
+        "UPDATE principals SET security_epoch = -1 WHERE realm = 'CRDB.TEST' AND name = 'bob'",
+    )
+    .await
+    .expect("corrupt epoch");
+    let err = replica
+        .security_state(&name("bob"), REALM)
+        .await
+        .expect_err("negative epoch");
+    assert_eq!(err.kind(), StoreErrorKind::Corrupt);
+
     let err = replica
         .security_state(&name("nobody"), REALM)
         .await

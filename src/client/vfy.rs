@@ -9,7 +9,7 @@ use crate::profile::{conf_boolean, Profile};
 use crate::protocol::ap::{ApReqOptions, AuthContext, AuthContextFlags, KeySource};
 use crate::protocol::Credential;
 use crate::transport::KdcTransport;
-use crate::types::PrincipalName;
+use crate::types::{EncryptionKey, PrincipalName};
 
 /// `DEFKTNAME`.
 pub const DEFAULT_KEYTAB_NAME: &str = "FILE:/etc/krb5.keytab";
@@ -81,6 +81,32 @@ pub fn resolve_keytab(name: &str) -> Result<Box<dyn VerifyKeytab>, Krb5Error> {
         }
         _ => Box::new(FileKeytab::new(name)),
     })
+}
+
+/// `lookup_etypes_for_keytab` (gic_keytab.c:85-140): the keys of the
+/// newest kvno for `name@realm` with a supported enctype. Empty when the
+/// keytab holds no suitable keys; a keytab read failure is an error.
+pub fn newest_keytab_keys<K: Keytab + ?Sized>(
+    kt: &K,
+    name: &PrincipalName,
+    realm: &str,
+) -> Result<Vec<EncryptionKey>, Krb5Error> {
+    let entries: Vec<_> = kt
+        .entries()?
+        .into_iter()
+        .filter(|e| {
+            same_principal(&e.principal, &e.realm, name, realm)
+                && crate::crypto::find_etype(e.key.keytype).is_ok()
+        })
+        .collect();
+    let Some(max) = entries.iter().map(|e| e.kvno).max() else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter(|e| e.kvno == max)
+        .map(|e| e.key)
+        .collect())
 }
 
 /// `copy_creds_except` (vfy_increds.c:47-80).
@@ -205,5 +231,53 @@ impl<T: KdcTransport> KerberosClient<T> {
             return Ok(());
         }
         ret
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::keytab::KeytabEntry;
+
+    fn entry(name: &str, realm: &str, kvno: u32, keytype: i32) -> KeytabEntry {
+        KeytabEntry {
+            principal: PrincipalName::new_principal(name),
+            realm: realm.into(),
+            timestamp: 0,
+            kvno,
+            key: EncryptionKey::new(keytype, vec![kvno as u8; 32]),
+        }
+    }
+
+    #[test]
+    fn newest_keytab_keys_picks_newest_supported_kvno() {
+        let kt = MemoryKeytab::from_entries(vec![
+            entry("alice", "EXAMPLE.COM", 1, 18),
+            entry("alice", "EXAMPLE.COM", 3, 18),
+            entry("alice", "EXAMPLE.COM", 3, 17),
+            entry("alice", "EXAMPLE.COM", 4, -9999),
+            entry("alice", "OTHER.COM", 5, 18),
+            entry("bob", "EXAMPLE.COM", 6, 18),
+        ]);
+        let me = PrincipalName::new_principal("alice");
+        let keys = newest_keytab_keys(&kt, &me, "EXAMPLE.COM").unwrap();
+        let types: Vec<_> = keys.iter().map(|k| k.keytype).collect();
+        assert_eq!(types, [18, 17]);
+        assert!(keys.iter().all(|k| k.key_bytes() == [3u8; 32]));
+        let none = PrincipalName::new_principal("carol");
+        assert!(newest_keytab_keys(&kt, &none, "EXAMPLE.COM")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn newest_keytab_keys_reports_read_errors() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"\x05\x02\x00\x00\x00\xff").unwrap();
+        let kt = FileKeytab::new(file.path());
+        let me = PrincipalName::new_principal("alice");
+        let r = newest_keytab_keys(&kt, &me, "EXAMPLE.COM");
+        assert!(matches!(r, Err(Krb5Error::Keytab(_))));
     }
 }

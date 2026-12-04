@@ -93,20 +93,12 @@ async fn unix_server(dir: &std::path::Path, log: Log) -> String {
     path.to_string_lossy().into_owned()
 }
 
-struct TempDir(std::path::PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 struct World {
     kdc: Kdc<MemoryStore>,
     log: Log,
     /// e-text of every KRB-ERROR the KDC sent.
     statuses: Mutex<Vec<String>>,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
 /// The KDC with a `udp` token type (indicator `typeind`) and a `DEFAULT`
@@ -114,12 +106,12 @@ struct World {
 /// `host/strong` requires the indicators in `require`.
 async fn world(otp: &str, require: Option<&str>) -> World {
     let log: Log = Arc::default();
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = TempDir(std::env::temp_dir().join(format!("kdc-otp-{}-{n}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("kdc-otp-")
+        .tempdir()
+        .unwrap();
     let udp = udp_server(log.clone()).await;
-    let unix = unix_server(&dir.0, log.clone()).await;
+    let unix = unix_server(dir.path(), log.clone()).await;
     let mut store = MemoryStore::new();
     store
         .add_random_key(
@@ -260,7 +252,7 @@ async fn unknown_token_type_is_a_config_error() {
 #[tokio::test]
 async fn unreachable_radius_server_is_reported() {
     let w = world("[]", None).await;
-    std::fs::remove_file(w._dir.0.join("DEFAULT.socket")).unwrap();
+    std::fs::remove_file(w._dir.path().join("DEFAULT.socket")).unwrap();
     assert!(otp_login(&w, "accept", None).await.is_err());
     assert!(statuses(&w).iter().any(|s| s == "OTP_RADIUS_UNREACHABLE"));
 }

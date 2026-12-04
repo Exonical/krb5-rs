@@ -1,8 +1,8 @@
 //! Real Turso files: opening, migrations, replication semantics, concurrency,
 //! rebuilds, crash recovery and serving a KDC.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use krb5_rs::kdc::kdb::master_key_from_password;
@@ -19,38 +19,24 @@ use krb5_rs::protocol::{
 };
 use krb5_rs::types::{EncryptionKey, PrincipalName};
 use krb5_rs_kdb_turso::{FailPoint, TursoOptions, TursoReplica};
+use tempfile::TempDir;
 
 const REALM: &str = "TURSO.TEST";
 
-struct TmpDir(PathBuf);
-
-impl TmpDir {
-    fn new() -> Self {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "krb5rs_turso_{}_{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("tmp dir");
-        Self(dir)
-    }
-
-    fn files(&self) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(&self.0)
-            .expect("read_dir")
-            .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
-            .collect();
-        v.sort();
-        v
-    }
+fn temp_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("krb5rs_turso_")
+        .tempdir()
+        .expect("temp dir")
 }
 
-impl Drop for TmpDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn files(dir: &TempDir) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
+        .collect();
+    v.sort();
+    v
 }
 
 fn master() -> EncryptionKey {
@@ -129,9 +115,9 @@ async fn epoch_of(r: &TursoReplica, who: &str) -> Option<u64> {
 
 #[tokio::test]
 async fn mvcc_is_set_on_create_and_verified_on_reopen() {
-    let dir = TmpDir::new();
+    let dir = temp_dir();
     {
-        let r = open(&dir.0).await;
+        let r = open(dir.path()).await;
         let s = r.status().await.expect("status");
         assert!(
             s.mvcc && s.journal_mode.eq_ignore_ascii_case("mvcc"),
@@ -141,10 +127,10 @@ async fn mvcc_is_set_on_create_and_verified_on_reopen() {
         assert!(s.checkpoint.is_none());
         r.health().await.expect("healthy");
     }
-    let r = open(&dir.0).await;
+    let r = open(dir.path()).await;
     assert!(r.status().await.expect("status").mvcc);
     assert_eq!(
-        dir.files()
+        files(&dir)
             .iter()
             .filter(|f| f.as_str() == "CURRENT")
             .count(),
@@ -154,8 +140,8 @@ async fn mvcc_is_set_on_create_and_verified_on_reopen() {
 
 #[tokio::test]
 async fn a_wal_mode_database_is_rejected_not_converted() {
-    let dir = TmpDir::new();
-    let file = dir.0.join("replica-initial.db");
+    let dir = temp_dir();
+    let file = dir.path().join("replica-initial.db");
     {
         let db = turso::Builder::new_local(file.to_str().expect("utf-8"))
             .build()
@@ -166,8 +152,8 @@ async fn a_wal_mode_database_is_rejected_not_converted() {
             .await
             .expect("create");
     }
-    std::fs::write(dir.0.join("CURRENT"), "replica-initial.db").expect("pointer");
-    let err = TursoReplica::open(&dir.0, TursoOptions::default(), master())
+    std::fs::write(dir.path().join("CURRENT"), "replica-initial.db").expect("pointer");
+    let err = TursoReplica::open(dir.path(), TursoOptions::default(), master())
         .await
         .expect_err("not MVCC");
     assert!(err.message().contains("MVCC"), "{err}");
@@ -175,10 +161,10 @@ async fn a_wal_mode_database_is_rejected_not_converted() {
 
 #[tokio::test]
 async fn migrations_are_idempotent_and_a_newer_schema_is_refused() {
-    let dir = TmpDir::new();
-    drop(open(&dir.0).await);
-    drop(open(&dir.0).await);
-    let file = dir.0.join("replica-initial.db");
+    let dir = temp_dir();
+    drop(open(dir.path()).await);
+    drop(open(dir.path()).await);
+    let file = dir.path().join("replica-initial.db");
     {
         let db = turso::Builder::new_local(file.to_str().expect("utf-8"))
             .build()
@@ -206,7 +192,7 @@ async fn migrations_are_idempotent_and_a_newer_schema_is_refused() {
         .expect("insert");
         conn.execute("COMMIT", ()).await.expect("commit");
     }
-    let err = TursoReplica::open(&dir.0, TursoOptions::default(), master())
+    let err = TursoReplica::open(dir.path(), TursoOptions::default(), master())
         .await
         .expect_err("newer schema");
     assert!(err.message().contains("newer"), "{err}");
@@ -216,8 +202,8 @@ async fn migrations_are_idempotent_and_a_newer_schema_is_refused() {
 
 #[tokio::test]
 async fn apply_upserts_deletes_and_recreates_with_versions() {
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     assert!(r.checkpoint().await.expect("checkpoint").is_none());
 
     let out = ReplicaSink::apply(
@@ -270,8 +256,8 @@ async fn apply_upserts_deletes_and_recreates_with_versions() {
 
 #[tokio::test]
 async fn stale_duplicate_and_out_of_order_changes_are_handled() {
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     ReplicaSink::apply(
         &r,
         batch(ts(50), vec![up(principal("a", "pw", 1, 5), ts(50))]),
@@ -319,8 +305,8 @@ async fn stale_duplicate_and_out_of_order_changes_are_handled() {
 
 #[tokio::test]
 async fn tombstones_block_a_stale_resurrection() {
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     // A delete arriving before any create leaves a tombstone.
     ReplicaSink::apply(&r, batch(ts(20), vec![del("ghost", ts(20))]))
         .await
@@ -360,8 +346,8 @@ async fn tombstones_block_a_stale_resurrection() {
 
 #[tokio::test]
 async fn a_failing_change_applies_nothing_and_leaves_the_checkpoint() {
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     ReplicaSink::apply(
         &r,
         batch(ts(10), vec![up(principal("keep", "pw", 1, 1), ts(10))]),
@@ -405,8 +391,8 @@ async fn a_failing_change_applies_nothing_and_leaves_the_checkpoint() {
 
 #[tokio::test]
 async fn policies_and_lockouts_replicate_too() {
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     let policy = Policy {
         name: "lock".into(),
         pw_max_fail: 3,
@@ -522,16 +508,16 @@ async fn crash_child() {
 
 #[tokio::test]
 async fn a_process_killed_mid_batch_recovers_to_the_last_committed_state() {
-    let dir = TmpDir::new();
+    let dir = temp_dir();
     let exe = std::env::current_exe().expect("test exe");
     let status = std::process::Command::new(exe)
         .args(["--exact", "crash_child", "--ignored", "--nocapture"])
-        .env("KRB5RS_TURSO_CRASH_DIR", &dir.0)
+        .env("KRB5RS_TURSO_CRASH_DIR", dir.path())
         .status()
         .expect("spawn child");
     assert!(!status.success(), "the child must have died");
 
-    let r = open(&dir.0).await;
+    let r = open(dir.path()).await;
     assert_eq!(r.checkpoint().await.expect("cp").expect("some").ts, ts(10));
     assert_eq!(epoch_of(&r, "durable").await, Some(1));
     assert!(r
@@ -553,9 +539,9 @@ async fn a_process_killed_mid_batch_recovers_to_the_last_committed_state() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn readers_see_consistent_principal_and_keys_while_a_writer_applies() {
-    let dir = TmpDir::new();
+    let dir = temp_dir();
     let r = open_with(
-        &dir.0,
+        dir.path(),
         TursoOptions {
             pool_size: 8,
             ..TursoOptions::default()
@@ -610,8 +596,8 @@ async fn readers_see_consistent_principal_and_keys_while_a_writer_applies() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_writers_on_one_row_both_commit_after_retries() {
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     let who = name("contended");
     let mut tasks = Vec::new();
     for _ in 0..8 {
@@ -643,8 +629,8 @@ async fn concurrent_writers_on_one_row_both_commit_after_retries() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_apply_and_an_auth_state_write_race_without_losing_either() {
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     let who = name("racer");
     let applier = {
         let r = r.clone();
@@ -695,8 +681,8 @@ async fn an_apply_and_an_auth_state_write_race_without_losing_either() {
 
 #[tokio::test]
 async fn recorded_auth_failures_survive_a_rebuild() {
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     let who = name("victim");
     for stamp in [100, 200] {
         AuthStateStore::apply(
@@ -726,12 +712,12 @@ async fn recorded_auth_failures_survive_a_rebuild() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_auth_failures_racing_a_rebuild_are_all_preserved() {
-    let dir = TmpDir::new();
+    let dir = temp_dir();
     let options = TursoOptions {
         max_retries: 128,
         ..TursoOptions::default()
     };
-    let r = open_with(&dir.0, options).await;
+    let r = open_with(dir.path(), options).await;
     let who = name("racer");
     for stamp in 0..7 {
         AuthStateStore::apply(
@@ -793,8 +779,8 @@ async fn concurrent_auth_failures_racing_a_rebuild_are_all_preserved() {
 
 // ------------------------------------------------------------ rebuild
 
-fn files_of(dir: &TmpDir) -> Vec<String> {
-    dir.files()
+fn files_of(dir: &TempDir) -> Vec<String> {
+    files(dir)
         .into_iter()
         .filter(|f| f.starts_with("replica-"))
         .collect()
@@ -802,8 +788,8 @@ fn files_of(dir: &TmpDir) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rebuild_switches_atomically_while_readers_run_and_old_files_go() {
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     ReplicaSink::apply(
         &r,
         batch(ts(10), vec![up(principal("old", "pw", 1, 1), ts(10))]),
@@ -861,21 +847,21 @@ async fn a_rebuild_switches_atomically_while_readers_run_and_old_files_go() {
     assert!(
         !old_file.exists(),
         "old database removed: {:?}",
-        dir.files()
+        files(&dir)
     );
     assert_eq!(
         files_of(&dir).iter().filter(|f| f.ends_with(".db")).count(),
         1,
         "{:?}",
-        dir.files()
+        files(&dir)
     );
 }
 
 #[tokio::test]
 async fn a_restart_follows_current_and_an_aborted_rebuild_leaves_nothing() {
-    let dir = TmpDir::new();
+    let dir = temp_dir();
     {
-        let r = open(&dir.0).await;
+        let r = open(dir.path()).await;
         ReplicaSink::apply(
             &r,
             batch(ts(10), vec![up(principal("old", "pw", 1, 1), ts(10))]),
@@ -906,8 +892,8 @@ async fn a_restart_follows_current_and_an_aborted_rebuild_leaves_nothing() {
         b.commit().await.expect("commit");
     }
     // A leftover from a crashed, uncommitted rebuild is cleaned on open.
-    std::fs::write(dir.0.join("replica-999.db"), b"junk").expect("orphan");
-    let r = open(&dir.0).await;
+    std::fs::write(dir.path().join("replica-999.db"), b"junk").expect("orphan");
+    let r = open(dir.path()).await;
     assert!(r
         .lookup(&name("new"), REALM)
         .await
@@ -919,12 +905,12 @@ async fn a_restart_follows_current_and_an_aborted_rebuild_leaves_nothing() {
         .expect("lookup")
         .is_none());
     assert_eq!(r.checkpoint().await.expect("cp").expect("some").ts, ts(100));
-    assert!(!dir.0.join("replica-999.db").exists());
+    assert!(!dir.path().join("replica-999.db").exists());
     assert_eq!(
         files_of(&dir).iter().filter(|f| f.ends_with(".db")).count(),
         1,
         "{:?}",
-        dir.files()
+        files(&dir)
     );
 }
 
@@ -935,11 +921,11 @@ fn service() -> PrincipalName {
 }
 
 /// Principals created by a FileStore, converted for replication.
-fn file_store_changes(dir: &TmpDir) -> Vec<Change> {
+fn file_store_changes(dir: &TempDir) -> Vec<Change> {
     use krb5_rs::crypto::SaltType;
     use krb5_rs::kdc::kdb::admin::{Admin, PrincipalOptions};
     use krb5_rs::kdc::kdb::FileStore;
-    let store = FileStore::create(&dir.0.join("principal"), REALM, &master()).expect("create");
+    let store = FileStore::create(&dir.path().join("principal"), REALM, &master()).expect("create");
     let admin = Admin::new(&store, vec![(18, SaltType::Normal), (17, SaltType::Normal)]);
     let plain = PrincipalOptions::default();
     admin
@@ -970,10 +956,10 @@ fn file_store_changes(dir: &TmpDir) -> Vec<Change> {
 
 #[tokio::test]
 async fn a_kdc_on_the_replica_serves_as_and_tgs_and_counts_lockouts() {
-    let files = TmpDir::new();
+    let files = temp_dir();
     let changes = file_store_changes(&files);
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     ReplicaSink::apply(&r, batch(ts(10), changes))
         .await
         .expect("apply");
@@ -1068,10 +1054,10 @@ async fn a_kdc_on_the_replica_serves_as_and_tgs_and_counts_lockouts() {
 
 #[tokio::test]
 async fn an_as_request_honours_a_lockout_replicated_from_the_authority() {
-    let files = TmpDir::new();
+    let files = temp_dir();
     let changes = file_store_changes(&files);
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     ReplicaSink::apply(&r, batch(ts(10), changes))
         .await
         .expect("principals");
@@ -1165,8 +1151,8 @@ async fn an_as_request_honours_a_lockout_replicated_from_the_authority() {
 
 #[tokio::test]
 async fn no_plaintext_key_bytes_reach_the_database_files() {
-    let dir = TmpDir::new();
-    let r = open(&dir.0).await;
+    let dir = temp_dir();
+    let r = open(dir.path()).await;
     let mut store = MemoryStore::new();
     store
         .add_with_password(
@@ -1200,7 +1186,7 @@ async fn no_plaintext_key_bytes_reach_the_database_files() {
     .expect("apply");
     // Also force the log into the database file, then scan everything.
     drop(r);
-    let r = open(&dir.0).await;
+    let r = open(dir.path()).await;
     assert!(r
         .lookup(&name("secret"), REALM)
         .await
@@ -1208,8 +1194,8 @@ async fn no_plaintext_key_bytes_reach_the_database_files() {
         .is_some());
     drop(r);
     let mut scanned = 0;
-    for f in dir.files() {
-        let bytes = std::fs::read(dir.0.join(&f)).expect("read");
+    for f in files(&dir) {
+        let bytes = std::fs::read(dir.path().join(&f)).expect("read");
         scanned += bytes.len();
         assert!(
             !bytes.windows(key.len()).any(|w| w == key.as_slice()),

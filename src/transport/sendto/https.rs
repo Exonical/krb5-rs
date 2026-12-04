@@ -86,26 +86,50 @@ pub(super) async fn https_conn(
     message: Vec<u8>,
     tx: UnboundedSender<ConnEvent>,
 ) {
+    let ra = crate::trace::raddr(true, &addr);
     let dead = |tx: &UnboundedSender<ConnEvent>| {
         let _ = tx.send(ConnEvent::Dead(id));
     };
+    let connect_failed = |tx: &UnboundedSender<ConnEvent>, why: &str| {
+        crate::k5trace!("TLS error: {why}");
+        crate::k5trace!("HTTPS error connecting to {ra}");
+        dead(tx)
+    };
     let Some(req) = proxy_request(&peer, &message) else {
+        crate::k5trace!("HTTPS error: cannot encode KDC proxy request for {ra}");
         return dead(&tx);
     };
-    let Ok(tcp) = TcpStream::connect(addr).await else {
-        return dead(&tx);
+    let tcp = match TcpStream::connect(addr).await {
+        Ok(tcp) => tcp,
+        Err(e) => {
+            crate::k5trace!("TCP error connecting to {ra}: {}", crate::trace::errno(&e));
+            return dead(&tx);
+        }
     };
     let Some(config) = client_config(&peer) else {
-        return dead(&tx);
+        return connect_failed(&tx, &anchors_error(&peer.target.anchors));
     };
-    let Ok(name) = ServerName::try_from(peer.servername.clone()) else {
-        return dead(&tx);
+    let name = match ServerName::try_from(peer.servername.clone()) {
+        Ok(name) => name,
+        Err(e) => {
+            return connect_failed(
+                &tx,
+                &format!("invalid server name \"{}\": {e}", peer.servername),
+            );
+        }
     };
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let Ok(mut stream) = connector.connect(name, tcp).await else {
-        return dead(&tx);
+    let mut stream = match connector.connect(name, tcp).await {
+        Ok(stream) => stream,
+        Err(e) => return connect_failed(&tx, &e.to_string()),
     };
-    if stream.write_all(&req).await.is_err() || stream.flush().await.is_err() {
+    if let Err(e) = async {
+        stream.write_all(&req).await?;
+        stream.flush().await
+    }
+    .await
+    {
+        crate::k5trace!("HTTPS error sending to {ra}: {}", crate::trace::errno(&e));
         return dead(&tx);
     }
     let _ = tx.send(ConnEvent::Established(id));
@@ -115,6 +139,9 @@ pub(super) async fn https_conn(
         // service_https_read: a reply reaching the limit kills the connection.
         let room = (MAX_KDC_RESPONSE_SIZE - buf.len()).min(chunk.len());
         if room == 0 {
+            crate::k5trace!(
+                "HTTPS error receiving from {ra}: response exceeds {MAX_KDC_RESPONSE_SIZE} bytes"
+            );
             return dead(&tx);
         }
         match stream.read(&mut chunk[..room]).await {
@@ -122,14 +149,32 @@ pub(super) async fn https_conn(
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             // SSL_OP_IGNORE_UNEXPECTED_EOF: a missing close_notify is fine.
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(_) => return dead(&tx),
+            Err(e) => {
+                crate::k5trace!(
+                    "HTTPS error receiving from {ra}: {}",
+                    crate::trace::errno(&e)
+                );
+                return dead(&tx);
+            }
         }
     }
     match parse_response(&buf) {
         Some(reply) => {
             let _ = tx.send(ConnEvent::Reply(id, idx, Transport::Https, reply));
         }
-        None => dead(&tx),
+        None => {
+            crate::k5trace!("HTTPS error: invalid KDC proxy response from {ra}");
+            dead(&tx)
+        }
+    }
+}
+
+/// Why [`client_config`] failed, for the trace log.
+fn anchors_error(anchors: &[String]) -> String {
+    if anchors.is_empty() {
+        "no system default trust anchors".into()
+    } else {
+        format!("cannot load http_anchors {}", anchors.join(", "))
     }
 }
 
@@ -243,6 +288,10 @@ impl ServerCertVerifier for MitVerifier {
         )
         .map_err(bad)?;
         if !check_cert_name_or_ip(end_entity.as_ref(), &self.expected) {
+            crate::k5trace!(
+                "TLS certificate name mismatch: server certificate is not for \"{}\"",
+                self.expected
+            );
             return Err(rustls::Error::InvalidCertificate(
                 CertificateError::NotValidForName,
             ));

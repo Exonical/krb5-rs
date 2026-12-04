@@ -15,7 +15,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use krb5_rs::crypto::find_etype;
@@ -36,16 +36,15 @@ use tokio::net::{TcpListener, UdpSocket};
 
 #[path = "common/mod.rs"]
 mod common;
-use common::kdc::{container_cli, kdc_addr_str, kdc_send_to, KDC_CONTAINER, TEST_REALM as REALM};
+use common::kdc::{
+    container_cli, exec_in, kdc_addr_str, kdc_send_to, live_host, KDC_CONTAINER,
+    TEST_REALM as REALM,
+};
 
 const PORT: u16 = 10394;
 const USER_PW: &str = "s4u-user-password";
 const SVC_KEYTAB: &str = "/tmp/s4u-svc.keytab";
 const CONF: &str = "/tmp/s4u-krb5.conf";
-
-fn host() -> String {
-    std::env::var("KDC_LIVE_HOST").unwrap_or_else(|_| "192.168.127.254".into())
-}
 
 fn tgs() -> PrincipalName {
     PrincipalName::new_srv_inst("krbtgt", REALM)
@@ -140,31 +139,6 @@ fn live() -> &'static Live {
     })
 }
 
-fn run(cmd: &str, stdin: Option<&str>) -> (i32, String) {
-    let mut child = Command::new(container_cli())
-        .args(["exec", "-i", KDC_CONTAINER, "bash", "-c", cmd])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("container exec");
-    {
-        let mut pipe = child.stdin.take().expect("stdin");
-        if let Some(s) = stdin {
-            pipe.write_all(s.as_bytes()).expect("write stdin");
-        }
-    }
-    let out = child.wait_with_output().expect("wait");
-    (
-        out.status.code().unwrap_or(-1),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    )
-}
-
 fn setup(cc: &str, principal: &str) -> String {
     let live = live();
     let krb5 = format!(
@@ -172,9 +146,9 @@ fn setup(cc: &str, principal: &str) -> String {
          dns_lookup_realm = false\n forwardable = true\n dns_canonicalize_hostname = false\n\
          [realms]\n {REALM} = {{\n  kdc = {}:{PORT}\n }}\n[domain_realm]\n \
          .test.realm = {REALM}\n",
-        host()
+        live_host()
     );
-    let (code, out) = run(&format!("cat > {CONF}"), Some(&krb5));
+    let (code, out) = exec_in(KDC_CONTAINER, &format!("cat > {CONF}"), Some(&krb5));
     assert_eq!(code, 0, "write krb5.conf: {out}");
     let cp = Command::new(container_cli())
         .args([
@@ -186,7 +160,8 @@ fn setup(cc: &str, principal: &str) -> String {
         .expect("cp");
     assert!(cp.status.success(), "cp keytab: {cp:?}");
     let env = format!("KRB5_CONFIG={CONF} KRB5CCNAME={cc} KRB5_KDC_PROFILE=/etc/krb5kdc/kdc.conf");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{env} kinit -k -t {SVC_KEYTAB} {principal}@{REALM}"),
         None,
     );
@@ -214,19 +189,21 @@ fn ticket_flags(klist: &str, service: &str) -> String {
 #[ignore = "requires podman + MIT client container"]
 fn mit_kvno_s4u2self_against_our_kdc() {
     let e = setup("/tmp/cc_s4u_self", "HTTP/s4u.test.realm");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{e} KRB5_TRACE=/dev/stderr kvno -I alice HTTP/s4u.test.realm@{REALM}"),
         None,
     );
     assert_eq!(code, 0, "kvno -I: {out}");
     assert!(out.contains("kvno = 1"), "{out}");
     assert!(out.contains("S4U2Self") || out.contains("s4u"), "{out}");
-    let (_, klist) = run(&format!("{e} klist -f"), None);
+    let (_, klist) = exec_in(KDC_CONTAINER, &format!("{e} klist -f"), None);
     // ok-to-auth-as-delegate: the S4U2Self ticket is forwardable.
     let flags = ticket_flags(&klist, &format!("HTTP/s4u.test.realm@{REALM}"));
     assert!(flags.contains('F'), "{klist}");
     // The ticket decrypts with the service keytab (kvno -k).
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{e} kvno -I alice -k {SVC_KEYTAB} HTTP/s4u.test.realm@{REALM}"),
         None,
     );
@@ -238,12 +215,13 @@ fn mit_kvno_s4u2self_against_our_kdc() {
 #[ignore = "requires podman + MIT client container"]
 fn mit_kvno_s4u2self_is_not_forwardable_with_delegation_targets_only() {
     let e = setup("/tmp/cc_s4u_nofwd", "HTTP/nofwd.test.realm");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{e} kvno -I alice HTTP/nofwd.test.realm@{REALM}"),
         None,
     );
     assert_eq!(code, 0, "kvno -I: {out}");
-    let (_, klist) = run(&format!("{e} klist -f"), None);
+    let (_, klist) = exec_in(KDC_CONTAINER, &format!("{e} klist -f"), None);
     let flags = ticket_flags(&klist, &format!("HTTP/nofwd.test.realm@{REALM}"));
     assert!(!flags.contains('F'), "{klist}");
 }
@@ -253,7 +231,8 @@ fn mit_kvno_s4u2self_is_not_forwardable_with_delegation_targets_only() {
 fn mit_kvno_s4u2proxy_traditional_and_rbcd_against_our_kdc() {
     let e = setup("/tmp/cc_s4u_proxy", "HTTP/s4u.test.realm");
     for target in ["target", "rbcdt"] {
-        let (code, out) = run(
+        let (code, out) = exec_in(
+            KDC_CONTAINER,
             &format!(
                 "{e} KRB5_TRACE=/dev/stderr kvno -I alice -P HTTP/{target}.test.realm@{REALM}"
             ),
@@ -261,7 +240,7 @@ fn mit_kvno_s4u2proxy_traditional_and_rbcd_against_our_kdc() {
         );
         assert_eq!(code, 0, "kvno -P {target}: {out}");
     }
-    let (_, klist) = run(&format!("{e} klist"), None);
+    let (_, klist) = exec_in(KDC_CONTAINER, &format!("{e} klist"), None);
     for target in ["target", "rbcdt"] {
         assert!(
             klist.contains(&format!("HTTP/{target}.test.realm@{REALM}")),
@@ -274,7 +253,8 @@ fn mit_kvno_s4u2proxy_traditional_and_rbcd_against_our_kdc() {
 #[ignore = "requires podman + MIT client container"]
 fn mit_kvno_s4u2proxy_denied_target_is_refused_by_our_kdc() {
     let e = setup("/tmp/cc_s4u_denied", "HTTP/s4u.test.realm");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{e} kvno -I alice -P HTTP/denied.test.realm@{REALM}"),
         None,
     );
@@ -292,20 +272,23 @@ const FAKE_CERT: &str = "-----BEGIN CERTIFICATE-----\nYWxpY2U=\n-----END y\n";
 fn mit_kvno_s4u2self_by_certificate_fails_like_against_mits_db2() {
     // Neither MIT db2 nor our MemoryStore maps certificates to principals
     // (KRB5_PLUGIN_OP_NOTSUPP): the AS probe gets a generic error.
-    let (code, out) = run("cat > /tmp/s4u-cert", Some(FAKE_CERT));
+    let (code, out) = exec_in(KDC_CONTAINER, "cat > /tmp/s4u-cert", Some(FAKE_CERT));
     assert_eq!(code, 0, "{out}");
     let mit = "KRB5CCNAME=/tmp/cc_s4u_cert_mit";
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{mit} kinit HTTP/server.test.realm@{REALM}"),
         Some("httpsecret\n"),
     );
     assert_eq!(code, 0, "kinit against MIT: {out}");
-    let (mit_code, mit_out) = run(
+    let (mit_code, mit_out) = exec_in(
+        KDC_CONTAINER,
         &format!("{mit} kvno -F /tmp/s4u-cert HTTP/server.test.realm@{REALM}"),
         None,
     );
     let e = setup("/tmp/cc_s4u_cert", "HTTP/s4u.test.realm");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{e} KRB5_TRACE=/dev/stderr kvno -F /tmp/s4u-cert HTTP/s4u.test.realm@{REALM}"),
         None,
     );
@@ -326,12 +309,14 @@ fn mit_kvno_s4u2self_by_certificate_fails_like_against_mits_db2() {
 fn mit_kvno_u2u_against_our_kdc_and_mits() {
     let e = setup("/tmp/cc_u2u_svc", "HTTP/s4u.test.realm");
     let alice = format!("KRB5_CONFIG={CONF} KRB5CCNAME=/tmp/cc_u2u_alice");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{alice} kinit alice@{REALM}"),
         Some(&format!("{USER_PW}\n")),
     );
     assert_eq!(code, 0, "kinit alice: {out}");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{e} KRB5_TRACE=/dev/stderr kvno --u2u /tmp/cc_u2u_alice alice@{REALM}"),
         None,
     );
@@ -339,12 +324,14 @@ fn mit_kvno_u2u_against_our_kdc_and_mits() {
     assert!(out.contains(&format!("alice@{REALM}: kvno = 0")), "{out}");
 
     let mit = "KRB5CCNAME=/tmp/cc_u2u_mit";
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{mit} kinit HTTP/server.test.realm@{REALM}"),
         Some("httpsecret\n"),
     );
     assert_eq!(code, 0, "kinit against MIT: {out}");
-    let (code, mit_out) = run(
+    let (code, mit_out) = exec_in(
+        KDC_CONTAINER,
         &format!("{mit} kvno --u2u /tmp/cc_u2u_mit HTTP/server.test.realm@{REALM}"),
         None,
     );
@@ -464,7 +451,8 @@ const UU_HELLO: &[u8] = b"Hello, other end of connection.\0";
 fn mit_uuclient_against_our_user_to_user_server() -> Result<(), BoxError> {
     setup("/tmp/cc_uu_unused", "HTTP/s4u.test.realm");
     let alice = format!("KRB5_CONFIG={CONF} KRB5CCNAME=/tmp/cc_uu_alice");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{alice} kinit alice@{REALM}"),
         Some(&format!("{USER_PW}\n")),
     );
@@ -501,8 +489,9 @@ fn mit_uuclient_against_our_user_to_user_server() -> Result<(), BoxError> {
         write_message(&mut s, &safe)?;
         Ok(pname)
     });
-    let (code, out) = run(
-        &format!("{alice} uuclient {} 'testing message' {port}", host()),
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
+        &format!("{alice} uuclient {} 'testing message' {port}", live_host()),
         None,
     );
     assert_eq!(code, 0, "uuclient: {out}");
@@ -543,7 +532,7 @@ fn container_ip() -> String {
 fn our_user_to_user_client_against_mit_uuserver() -> Result<(), BoxError> {
     const UU_PORT: u16 = 10395;
     let e = setup("/tmp/cc_uu_svc", "HTTP/s4u.test.realm");
-    let _ = run("pkill -x uuserver", None);
+    let _ = exec_in(KDC_CONTAINER, "pkill -x uuserver", None);
     let started = Command::new(container_cli())
         .args([
             "exec",
@@ -560,7 +549,7 @@ fn our_user_to_user_client_against_mit_uuserver() -> Result<(), BoxError> {
     struct StopUuserver;
     impl Drop for StopUuserver {
         fn drop(&mut self) {
-            let _ = run("pkill -x uuserver", None);
+            let _ = exec_in(KDC_CONTAINER, "pkill -x uuserver", None);
         }
     }
     let _stop = StopUuserver;
@@ -591,7 +580,7 @@ fn our_user_to_user_client_against_mit_uuserver() -> Result<(), BoxError> {
         .contains(krb5_rs::types::ApOptions::USE_SESSION_KEY));
     let (msg, _) = ac.rd_safe(&read_message(&mut s)?).expect("rd_safe");
     assert_eq!(msg, UU_HELLO);
-    let (_, log) = run("cat /tmp/uuserver.log", None);
+    let (_, log) = exec_in(KDC_CONTAINER, "cat /tmp/uuserver.log", None);
     assert!(
         log.contains("client principal is \"alice@TEST.REALM\""),
         "{log}"
@@ -604,7 +593,7 @@ fn cp_ccache(container_path: &str, host_path: &std::path::Path, to_host: bool) {
     let remote = format!("{KDC_CONTAINER}:{container_path}");
     let local = host_path.to_string_lossy().into_owned();
     if to_host {
-        let (code, out) = run(&format!("chmod 644 {container_path}"), None);
+        let (code, out) = exec_in(KDC_CONTAINER, &format!("chmod 644 {container_path}"), None);
         assert_eq!(code, 0, "chmod: {out}");
     }
     let (from, to) = if to_host {
@@ -629,7 +618,8 @@ fn mit_kvno_and_our_client_share_s4u_ccache_entries() {
 
     let cc = "/tmp/cc_s4u_share";
     let e = setup(cc, "HTTP/s4u.test.realm");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{e} kvno -I alice -P HTTP/target.test.realm@{REALM}"),
         None,
     );
@@ -638,7 +628,7 @@ fn mit_kvno_and_our_client_share_s4u_ccache_entries() {
     let _ = std::fs::remove_file(&local);
     cp_ccache(cc, &local, true);
 
-    let addr = format!("{}:{PORT}", host()).parse().expect("addr");
+    let addr = format!("{}:{PORT}", live_host()).parse().expect("addr");
     let client = KerberosClient::new(REALM, TcpTransport::new(addr));
     let mut ccache = FileCcache::new(&local);
     let alice = PrincipalName::new_principal("alice");
@@ -672,7 +662,7 @@ fn mit_kvno_and_our_client_share_s4u_ccache_entries() {
     });
 
     cp_ccache(cc, &local, false);
-    let (code, out) = run(
+    let (code, out) = exec_in(KDC_CONTAINER,
         &format!(
             "{e} KRB5_TRACE=/dev/stderr kvno --cached-only -I alice -P HTTP/rbcdt.test.realm@{REALM}"
         ),

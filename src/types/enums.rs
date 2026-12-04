@@ -1,5 +1,8 @@
 //! Kerberos enumeration types (named integer constants).
 
+/// Kerberos protocol version number (RFC 4120 §5.1, `KRB5_PVNO`).
+pub const PVNO: i32 = 5;
+
 /// Principal name types (RFC 4120 §6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
@@ -96,10 +99,13 @@ pub enum PaDataType {
     EtypeInfo = 11,
     EtypeInfo2 = 19,
     PaPacRequest = 128,
+    ForUser = 129,
+    S4uX509User = 130,
     FxCookie = 133,
     FxFast = 136,
     FxError = 137,
     EncryptedChallenge = 138,
+    PkinitKx = 147,
     ReqEncPaRep = 149,
     AsFreshness = 150,
     Spake = 151,
@@ -119,10 +125,13 @@ impl TryFrom<i32> for PaDataType {
             11 => Ok(Self::EtypeInfo),
             19 => Ok(Self::EtypeInfo2),
             128 => Ok(Self::PaPacRequest),
+            129 => Ok(Self::ForUser),
+            130 => Ok(Self::S4uX509User),
             133 => Ok(Self::FxCookie),
             136 => Ok(Self::FxFast),
             137 => Ok(Self::FxError),
             138 => Ok(Self::EncryptedChallenge),
+            147 => Ok(Self::PkinitKx),
             149 => Ok(Self::ReqEncPaRep),
             150 => Ok(Self::AsFreshness),
             151 => Ok(Self::Spake),
@@ -235,6 +244,7 @@ pub enum AuthDataType {
     MandatoryForKdc = 8,
     Win2kPac = 128,
     EtypeNegotiation = 129,
+    ApOptions = 143,
 }
 
 impl TryFrom<i32> for AuthDataType {
@@ -248,10 +258,20 @@ impl TryFrom<i32> for AuthDataType {
             8 => Ok(Self::MandatoryForKdc),
             128 => Ok(Self::Win2kPac),
             129 => Ok(Self::EtypeNegotiation),
+            143 => Ok(Self::ApOptions),
             other => Err(other),
         }
     }
 }
+
+/// `KRB5_AUTHDATA_IF_RELEVANT`.
+pub const AD_IF_RELEVANT: i32 = AuthDataType::IfRelevant as i32;
+/// `KRB5_AUTHDATA_ETYPE_NEGOTIATION` (RFC 4537).
+pub const AD_ETYPE_NEGOTIATION: i32 = AuthDataType::EtypeNegotiation as i32;
+/// `KRB5_AUTHDATA_AP_OPTIONS` (MS-KILE AD-AUTH-DATA-AP-OPTIONS).
+pub const AD_AP_OPTIONS: i32 = AuthDataType::ApOptions as i32;
+/// `KERB_AP_OPTIONS_CBT` (MS-KILE), stored little-endian in AD_AP_OPTIONS.
+pub const AP_OPTIONS_CBT: u32 = 0x4000;
 
 /// Last-request types (RFC 4120 §5.4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

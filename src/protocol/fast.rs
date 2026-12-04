@@ -17,9 +17,6 @@ use super::credential::Credential;
 /// FX-FAST-ARMOR-AP-REQUEST armor type (RFC 6113 §5.4.1).
 pub const FX_FAST_ARMOR_AP_REQUEST: i32 = 1;
 
-/// PA-TGS-REQ padata type (RFC 4120 §7.5.1).
-const PA_TGS_REQ: i32 = 1;
-
 /// Which KDC message a FAST request wraps (encoder selection).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastMsgType {
@@ -137,15 +134,12 @@ impl FastState {
             .send_subkey()
             .cloned()
             .ok_or(Krb5Error::ReplyValidation("armor AP-REQ without subkey"))?;
-        self.armor_key = Some(
-            fx_cf2(
-                &subkey,
-                b"subkeyarmor",
-                &armor_tgt.session_key,
-                b"ticketarmor",
-            )
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?,
-        );
+        self.armor_key = Some(fx_cf2(
+            &subkey,
+            b"subkeyarmor",
+            &armor_tgt.session_key,
+            b"ticketarmor",
+        )?);
         self.armor = Some(KrbFastArmor {
             armor_type: FX_FAST_ARMOR_AP_REQUEST,
             armor_value: OctetString::from(ap_req_der),
@@ -161,10 +155,7 @@ impl FastState {
         session: &EncryptionKey,
     ) -> Result<(), Krb5Error> {
         self.armor = None;
-        self.armor_key = Some(
-            fx_cf2(subkey, b"subkeyarmor", session, b"ticketarmor")
-                .map_err(|e| Krb5Error::Crypto(e.to_string()))?,
-        );
+        self.armor_key = Some(fx_cf2(subkey, b"subkeyarmor", session, b"ticketarmor")?);
         Ok(())
     }
 
@@ -186,10 +177,12 @@ impl FastState {
 
         // Inner padata: the request padata minus PA-TGS-REQ entries.
         let original = req.padata.clone().unwrap_or_default();
-        let tgs_pa = original.iter().find(|pa| pa.padata_type == PA_TGS_REQ);
+        let tgs_pa = original
+            .iter()
+            .find(|pa| pa.padata_type == PaDataType::TgsReq as i32);
         let inner_padata: Vec<PaData> = original
             .iter()
-            .filter(|pa| pa.padata_type != PA_TGS_REQ)
+            .filter(|pa| pa.padata_type != PaDataType::TgsReq as i32)
             .cloned()
             .collect();
 
@@ -200,8 +193,7 @@ impl FastState {
         };
         let fast_req_der = rasn::der::encode(&fast_req)?;
 
-        let profile =
-            find_etype(armor_key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(armor_key.keytype)?;
         let req_checksum = Checksum {
             cksumtype: profile.checksum_type(),
             checksum: profile
@@ -209,16 +201,14 @@ impl FastState {
                     armor_key.key_bytes(),
                     key_usage::FAST_REQ_CHKSUM,
                     to_be_checksummed,
-                )
-                .map_err(|e| Krb5Error::Crypto(e.to_string()))?
+                )?
                 .into(),
         };
         let enc_fast_req = EncryptedData {
             etype: armor_key.keytype,
             kvno: None,
             cipher: profile
-                .encrypt(armor_key.key_bytes(), key_usage::FAST_ENC, &fast_req_der)
-                .map_err(|e| Krb5Error::Crypto(e.to_string()))?
+                .encrypt(armor_key.key_bytes(), key_usage::FAST_ENC, &fast_req_der)?
                 .into(),
         };
         let armored = PaFxFastRequest::ArmoredData(KrbFastArmoredReq {
@@ -242,7 +232,7 @@ impl FastState {
                 list.extend(
                     original
                         .iter()
-                        .filter(|pa| pa.padata_type != PA_TGS_REQ)
+                        .filter(|pa| pa.padata_type != PaDataType::TgsReq as i32)
                         .cloned(),
                 );
                 list
@@ -268,8 +258,7 @@ impl FastState {
     ) -> Result<(KrbFastResponse, &'static dyn EtypeProfile), Krb5Error> {
         let reply: PaFxFastReply = rasn::der::decode(fx_pa.padata_value.as_ref())?;
         let PaFxFastReply::ArmoredData(armored) = reply;
-        let profile =
-            find_etype(armor_key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(armor_key.keytype)?;
         let plain = profile
             .decrypt(
                 armor_key.key_bytes(),
@@ -395,8 +384,7 @@ impl FastState {
         existing: &EncryptionKey,
     ) -> Result<EncryptionKey, Krb5Error> {
         match strengthen {
-            Some(s) => fx_cf2(s, b"strengthenkey", existing, b"replykey")
-                .map_err(|e| Krb5Error::Crypto(e.to_string())),
+            Some(s) => fx_cf2(s, b"strengthenkey", existing, b"replykey").map_err(Krb5Error::from),
             None => Ok(existing.clone()),
         }
     }
@@ -422,7 +410,7 @@ impl Default for FastState {
 fn inner_padata_len(original: &[PaData]) -> usize {
     original
         .iter()
-        .filter(|pa| pa.padata_type != PA_TGS_REQ)
+        .filter(|pa| pa.padata_type != PaDataType::TgsReq as i32)
         .count()
 }
 
@@ -446,21 +434,17 @@ pub fn build_pa_encrypted_challenge(
         b"clientchallengearmor",
         as_key,
         b"challengelongterm",
-    )
-    .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+    )?;
     let ts_enc = rasn::der::encode(&PaEncTsEnc {
         patimestamp: ts,
         pausec: usec,
     })?;
-    let profile =
-        find_etype(challenge_key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
-    let cipher = profile
-        .encrypt(
-            challenge_key.key_bytes(),
-            key_usage::ENC_CHALLENGE_CLIENT,
-            &ts_enc,
-        )
-        .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+    let profile = find_etype(challenge_key.keytype)?;
+    let cipher = profile.encrypt(
+        challenge_key.key_bytes(),
+        key_usage::ENC_CHALLENGE_CLIENT,
+        &ts_enc,
+    )?;
     let enc = EncryptedData {
         etype: challenge_key.keytype,
         kvno: None,
@@ -486,10 +470,9 @@ pub fn verify_kdc_challenge(
         b"kdcchallengearmor",
         as_key,
         b"challengelongterm",
-    )
-    .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+    )?;
     let enc: EncryptedData = rasn::der::decode(padata_value)?;
-    let profile = find_etype(enc.etype).map_err(|_| Krb5Error::UnsupportedEtype(enc.etype))?;
+    let profile = find_etype(enc.etype)?;
     profile
         .decrypt(
             challenge_key.key_bytes(),

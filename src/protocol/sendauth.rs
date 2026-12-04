@@ -11,7 +11,7 @@
 use std::fmt;
 use std::io;
 
-use chrono::{Timelike, Utc};
+use chrono::Utc;
 use rasn::types::GeneralString;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -134,30 +134,25 @@ pub async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<u8>
 
 /// Encode a KRB-ERROR as `krb5_recvauth` does: `server` (or `????`) and its
 /// realm, with the text carrying MIT's trailing NUL.
+///
+/// Fails rather than returning an empty message, which sendauth reads as
+/// acceptance.
 pub fn krb_error(
     server: &PrincipalName,
     realm: &str,
     client: Option<(&PrincipalName, &str)>,
     code: i32,
     text: &str,
-) -> Vec<u8> {
-    let now = Utc::now();
+) -> Result<Vec<u8>, Krb5Error> {
+    let (stime, susec) = KrbErrorMsg::server_time(Utc::now());
+    let realm = GeneralString::from_bytes(realm.as_bytes()).unwrap_or_default();
     let msg = KrbErrorMsg {
-        pvno: 5,
-        msg_type: 30,
-        ctime: None,
-        cusec: None,
-        stime: now.with_nanosecond(0).unwrap_or(now).fixed_offset(),
-        susec: i32::try_from(now.timestamp_subsec_micros()).unwrap_or(0),
-        error_code: code,
         crealm: client.and_then(|(_, r)| GeneralString::from_bytes(r.as_bytes()).ok()),
         cname: client.map(|(c, _)| c.clone()),
-        realm: GeneralString::from_bytes(realm.as_bytes()).unwrap_or_default(),
-        sname: server.clone(),
         e_text: GeneralString::from_bytes(&nul_terminated(text)).ok(),
-        e_data: None,
+        ..KrbErrorMsg::new(code, realm, server.clone(), stime, susec)
     };
-    rasn::der::encode(&msg).unwrap_or_default()
+    Ok(rasn::der::encode(&msg)?)
 }
 
 /// Client half of `krb5_sendauth` (sendauth.c:44-238) with the service
@@ -241,9 +236,37 @@ pub async fn recvauth<S: AsyncRead + AsyncWrite + Unpin>(
                 (None, Ok(req)) => String::from_utf8_lossy(req.ticket.realm.as_bytes()).to_string(),
                 _ => realm.to_string(),
             };
-            let msg = krb_error(sname, &err_realm, None, error_code(&e), &e.to_string());
-            let _ = write_message(stream, &msg).await;
+            if let Ok(msg) = krb_error(sname, &err_realm, None, error_code(&e), &e.to_string()) {
+                let _ = write_message(stream, &msg).await;
+            }
             Err(e.into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn krb_error_encodes_non_empty_rejection() {
+        let server = PrincipalName::new_principal("host/example.com");
+        let client = PrincipalName::new_principal("alice");
+        let der = krb_error(
+            &server,
+            "EXAMPLE.COM",
+            Some((&client, "CLIENT.COM")),
+            KRB_ERR_GENERIC,
+            "boom",
+        )
+        .expect("encode KRB-ERROR");
+        assert!(!der.is_empty());
+        let msg: KrbErrorMsg = rasn::der::decode(&der).expect("decode KRB-ERROR");
+        assert_eq!(msg.msg_type, 30);
+        assert_eq!(msg.error_code, KRB_ERR_GENERIC);
+        assert_eq!(msg.realm.as_bytes(), b"EXAMPLE.COM");
+        assert_eq!(msg.sname, server);
+        assert_eq!(msg.cname, Some(client));
+        assert_eq!(error_text(&msg), "boom");
     }
 }
