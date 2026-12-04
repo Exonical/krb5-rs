@@ -26,8 +26,9 @@ use crate::protocol::ap::encrypt_ticket_part;
 use crate::types::error_codes::*;
 use crate::types::{
     is_anonymous_name, AsRep, EncAsRepPart, EncKdcRepPart, EncTicketPart, EncryptedData,
-    EncryptionKey, KdcOptions, KdcRep, KdcReq, KerberosFlags, LastReqEntry, NameType, PaData,
-    PaDataType, PrincipalName, Realm, Ticket, TicketFlags, TransitedEncoding, ANONYMOUS_REALM,
+    EncryptionKey, KdcOptions, KdcRep, KdcReq, KerberosFlags, LastReqEntry, MessageType, NameType,
+    PaData, PaDataType, PrincipalName, Realm, Ticket, TicketFlags, TransitedEncoding,
+    ANONYMOUS_REALM, PVNO,
 };
 
 /// `KRB5_NT_X500_PRINCIPAL`.
@@ -120,7 +121,7 @@ impl<S: PrincipalStore> Kdc<S> {
         audited: &mut Option<PrincipalEntry>,
     ) -> Result<Vec<u8>, KdcError> {
         let kdc_time = now.timestamp();
-        if req.msg_type != 10 {
+        if req.msg_type != MessageType::AsReq as i32 {
             return Err(KdcError::generic("VALIDATE_MESSAGE_TYPE"));
         }
 
@@ -862,8 +863,8 @@ impl<S: PrincipalStore> Kdc<S> {
             .map_err(|_| KdcError::generic("ENCRYPT_REPLY"))?;
 
         let rep = AsRep(KdcRep {
-            pvno: 5,
-            msg_type: 11,
+            pvno: PVNO,
+            msg_type: MessageType::AsRep as i32,
             padata: Some(outer_padata),
             crealm: outer_crealm,
             cname: outer_cname,

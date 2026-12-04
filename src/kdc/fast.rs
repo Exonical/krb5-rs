@@ -632,23 +632,15 @@ mod tests {
             fast_options: 0,
             nonce: 99,
         };
-        let inner = KrbErrorMsg {
-            pvno: 5,
-            msg_type: 30,
-            ctime: None,
-            cusec: None,
-            stime: Utc::now().fixed_offset(),
-            susec: 0,
-            error_code: 25,
-            crealm: None,
-            cname: None,
-            realm: general_string(REALM).expect("realm"),
-            sname: krbtgt_name(REALM).expect("sname"),
-            e_text: None,
-            e_data: None,
-        };
+        let inner = KrbErrorMsg::new(
+            25,
+            general_string(REALM).expect("realm"),
+            krbtgt_name(REALM).expect("sname"),
+            Utc::now().fixed_offset(),
+            0,
+        );
         let hint = PaData {
-            padata_type: 133,
+            padata_type: PaDataType::FxCookie as i32,
             padata_value: OctetString::from(b"MIT".to_vec()),
         };
         let der = wrap_error(&state, &inner, vec![hint]).expect("wrap");

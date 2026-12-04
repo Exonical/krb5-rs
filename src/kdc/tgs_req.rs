@@ -32,8 +32,8 @@ use crate::types::error_codes::*;
 use crate::types::{
     ApOptions, ApReq, Authenticator, AuthorizationDataElement, Checksum, CksumType, EncKdcRepPart,
     EncTgsRepPart, EncTicketPart, EncryptedData, EncryptionKey, KdcOptions, KdcRep, KdcReq,
-    KerberosFlags, KerberosTime, LastReqEntry, PaDataType, PrincipalName, Realm, TgsRep,
-    TicketFlags, TransitedEncoding,
+    KerberosFlags, KerberosTime, LastReqEntry, MessageType, PaDataType, PrincipalName, Realm,
+    TgsRep, TicketFlags, TransitedEncoding, PVNO,
 };
 use crate::Krb5Error;
 
@@ -347,7 +347,7 @@ impl<S: PrincipalStore> Kdc<S> {
         now: DateTime<Utc>,
         ctx: &mut ErrorContext,
     ) -> Result<Vec<u8>, KdcError> {
-        if req.msg_type != 12 {
+        if req.msg_type != MessageType::TgsReq as i32 {
             return Err(KdcError::generic("VALIDATE_MESSAGE_TYPE"));
         }
         let hdr = self.verify_header(req, raw, now, ctx).await?;
@@ -1310,8 +1310,8 @@ impl<S: PrincipalStore> Kdc<S> {
             .map_err(|_| KdcError::generic("ENCRYPT_REPLY"))?;
 
         let rep = TgsRep(KdcRep {
-            pvno: 5,
-            msg_type: 13,
+            pvno: PVNO,
+            msg_type: MessageType::TgsRep as i32,
             padata: outer_padata,
             crealm: outer_crealm,
             cname: outer_cname,

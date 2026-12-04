@@ -1,5 +1,8 @@
 //! Kerberos enumeration types (named integer constants).
 
+/// Kerberos protocol version number (RFC 4120 §5.1, `KRB5_PVNO`).
+pub const PVNO: i32 = 5;
+
 /// Principal name types (RFC 4120 §6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]

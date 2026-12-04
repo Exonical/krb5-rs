@@ -2,12 +2,12 @@
 //! `prepare_error_as`, do_tgs_req.c `prepare_error_tgs`, kdc_util.c
 //! `errcode_to_protocol`).
 
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Utc};
 use rasn::types::{GeneralString, OctetString};
 use rasn::{AsnType, Decode, Decoder, Encode, Encoder};
 
 use crate::types::error_codes::*;
-use crate::types::{KrbErrorMsg, PaData, PrincipalName};
+use crate::types::{KrbErrorMsg, PaData, PaDataType, PrincipalName};
 use crate::Krb5Error;
 
 /// KRB_AP_ERR_ILL_CR_TKT (not in [`crate::types::error_codes`]).
@@ -55,7 +55,7 @@ impl KdcError {
     pub(crate) fn with_typed_e_data(mut self, items: Vec<PaData>) -> Result<Self, KdcError> {
         let mut list = items;
         list.push(PaData {
-            padata_type: 133,
+            padata_type: PaDataType::FxCookie as i32,
             padata_value: OctetString::from(b"MIT".to_vec()),
         });
         self.e_data = Some(rasn::der::encode(&list)?);
@@ -141,21 +141,19 @@ pub(crate) fn krbtgt_name(realm: &str) -> Result<PrincipalName, KdcError> {
 pub(crate) fn build_krb_error(err: &KdcError, ctx: &ErrorContext, now: DateTime<Utc>) -> Vec<u8> {
     let fallback = |s: &str| GeneralString::from_bytes(s.as_bytes()).unwrap_or_default();
     let make = |crealm: Option<&str>, cname: Option<&PrincipalName>, e_data: Option<Vec<u8>>| {
+        let (stime, susec) = KrbErrorMsg::server_time(now);
         KrbErrorMsg {
-            pvno: 5,
-            msg_type: 30,
-            ctime: None,
-            cusec: None,
-            // RFC 4120 §5.2.3: no fractional seconds (MIT rejects them).
-            stime: now.with_nanosecond(0).unwrap_or(now).fixed_offset(),
-            susec: i32::try_from(now.timestamp_subsec_micros()).unwrap_or(0),
-            error_code: err.code,
             crealm: crealm.map(fallback),
             cname: cname.cloned(),
-            realm: fallback(&ctx.realm),
-            sname: ctx.sname.clone(),
             e_text: err.e_text.as_deref().map(fallback),
             e_data: e_data.map(OctetString::from),
+            ..KrbErrorMsg::new(
+                err.code,
+                fallback(&ctx.realm),
+                ctx.sname.clone(),
+                stime,
+                susec,
+            )
         }
     };
 
