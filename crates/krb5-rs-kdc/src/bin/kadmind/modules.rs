@@ -68,7 +68,12 @@ fn teardown(f: Option<unsafe extern "C" fn(*mut c_void)>, data: *mut c_void) -> 
 
 /// `kadm5_destroy` before exiting: close every loaded module still open,
 /// in load order, even while handles to it are still held.
-#[allow(dead_code)]
+// `allow`, not `expect`: krb5-rs-kdb includes this file and calls
+// `close_all`, so the expectation would be unfulfilled there.
+#[allow(
+    dead_code,
+    reason = "krb5-rs-kadmind exits only through die() (MIT kadmind's fail_to_start, which skips kadm5_destroy), usage() or a signal"
+)]
 pub fn close_all() {
     let open = std::mem::take(&mut *OPEN.lock().unwrap_or_else(PoisonError::into_inner));
     for t in open.iter().filter_map(Weak::upgrade) {
