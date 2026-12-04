@@ -96,23 +96,6 @@ fn admin_name(realm: &str) -> Vec<u8> {
     unparse_name(&PrincipalName::new_principal("krb5-rs-kdb"), realm)
 }
 
-fn auth_state_of(entry: &MitEntry) -> AuthState {
-    AuthState {
-        fail_count: entry.fail_auth_count,
-        last_failed: i64::from(entry.last_failed),
-        last_success: i64::from(entry.last_success),
-    }
-}
-
-fn set_auth_state(entry: &mut MitEntry, state: AuthState) -> Result<(), StoreError> {
-    entry.last_success = u32::try_from(state.last_success)
-        .map_err(|_| StoreError::backend("last_success is outside MIT's u32 timestamp range"))?;
-    entry.last_failed = u32::try_from(state.last_failed)
-        .map_err(|_| StoreError::backend("last_failed is outside MIT's u32 timestamp range"))?;
-    entry.fail_auth_count = state.fail_count;
-    Ok(())
-}
-
 async fn spawn_write<T, F>(operation: &'static str, f: F) -> Result<T, StoreError>
 where
     T: Send + 'static,
@@ -572,7 +555,7 @@ impl Db2Store {
         Ok(self
             .get_raw(name, realm)?
             .as_ref()
-            .map(auth_state_of)
+            .map(MitEntry::auth_state)
             .unwrap_or_default())
     }
 
@@ -590,7 +573,7 @@ impl Db2Store {
         let Some(mut entry) = get_entry(&mut g, &key)? else {
             return Ok(AuthState::default());
         };
-        let mut state = auth_state_of(&entry);
+        let mut state = entry.auth_state();
         let before = state;
         match update {
             AuthStateUpdate::Failure { .. } if opts.disable_lockout => {}
@@ -606,7 +589,7 @@ impl Db2Store {
             other => state.apply(&other),
         }
         if state != before {
-            set_auth_state(&mut entry, state)?;
+            entry.set_auth_state(state)?;
             put_entry(&mut g, &entry)?;
             g.commit().map_err(|e| io_err("writing principal", e))?;
         }
