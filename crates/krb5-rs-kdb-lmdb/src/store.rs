@@ -1658,8 +1658,7 @@ fn publish_environments(
             &appended(database_name, suffix),
         )?;
     }
-    sync_parent(&main_path(database_name));
-    Ok(())
+    sync_parent(&main_path(database_name))
 }
 
 fn conversion_lock(database_name: &Path) -> Result<ConvertLock, StoreError> {
@@ -1700,7 +1699,7 @@ fn move_legacy_to_backup(database_name: &Path) -> Result<(), StoreError> {
             backup.display()
         ))
     })?;
-    sync_parent(&backup);
+    sync_parent(&backup)?;
     eprintln!(
         "converted legacy krb5-rs database {} to MIT klmdb; backup: {}",
         database_name.display(),
@@ -1728,16 +1727,21 @@ fn finish_legacy_backup(database_name: &Path) -> Result<(), StoreError> {
 }
 
 #[cfg(unix)]
-fn sync_parent(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
+fn sync_parent(path: &Path) -> Result<(), StoreError> {
+    let parent = match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => return Ok(()),
+    };
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| StoreError::backend(format!("syncing directory {}: {e}", parent.display())))
 }
 
 #[cfg(not(unix))]
-fn sync_parent(_path: &Path) {}
+fn sync_parent(_path: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
 
 fn rename_env_file(from: &Path, to: &Path) -> Result<(), StoreError> {
     if !from.exists() {
@@ -2540,6 +2544,18 @@ mod tests {
                 .expect("write during reads");
         }
         reader.await.expect("reader task");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_parent_reports_directory_errors() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        sync_parent(&directory.path().join("principal.mdb")).expect("existing directory");
+        sync_parent(Path::new("principal.mdb")).expect("bare file name syncs the cwd");
+        let error = sync_parent(&directory.path().join("missing").join("principal.mdb"))
+            .expect_err("missing directory");
+        assert_eq!(error.kind(), StoreErrorKind::Backend);
+        assert!(error.to_string().contains("syncing directory"), "{error}");
     }
 
     #[test]
