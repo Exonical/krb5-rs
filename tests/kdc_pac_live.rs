@@ -4,8 +4,7 @@
 //! Requires podman + the compose containers. Run with:
 //!   cargo test --all-features --test kdc_pac_live -- --ignored --test-threads=1
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use krb5_rs::crypto::find_etype;
@@ -26,8 +25,8 @@ use tokio::net::{TcpListener, UdpSocket};
 #[path = "common/mod.rs"]
 mod common;
 use common::kdc::{
-    acquire_tgt, container_cli, get_service_ticket, kdc_other_addr_str, kdc_send_to, KDC_CONTAINER,
-    TEST_REALM,
+    acquire_tgt, container_cli, exec_in, get_service_ticket, kdc_other_addr_str, kdc_send_to,
+    live_host, KDC_CONTAINER, TEST_REALM,
 };
 
 const OTHER_CONTAINER: &str = "krb5-rs-kdc-other-1";
@@ -37,10 +36,6 @@ const CROSS_PORT: u16 = 10393;
 const PASSWORD: &str = "pac-live-password";
 const HTTP_PASSWORD: &str = "httpsecret";
 const TRUST_PASSWORD: &str = "crosstrust";
-
-fn host() -> String {
-    std::env::var("KDC_LIVE_HOST").unwrap_or_else(|_| "192.168.127.254".into())
-}
 
 fn tgs(instance: &str) -> PrincipalName {
     PrincipalName::new_srv_inst("krbtgt", instance)
@@ -130,31 +125,6 @@ fn start_servers() {
     });
 }
 
-fn run_in(container: &str, cmd: &str, stdin: Option<&str>) -> (i32, String) {
-    let mut child = Command::new(container_cli())
-        .args(["exec", "-i", container, "bash", "-c", cmd])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("container exec");
-    {
-        let mut pipe = child.stdin.take().expect("stdin");
-        if let Some(s) = stdin {
-            pipe.write_all(s.as_bytes()).expect("write stdin");
-        }
-    }
-    let out = child.wait_with_output().expect("wait");
-    (
-        out.status.code().unwrap_or(-1),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    )
-}
-
 #[test]
 #[ignore = "requires podman + MIT KDC container"]
 fn our_library_parses_and_verifies_pac_in_mit_issued_service_ticket() {
@@ -207,12 +177,12 @@ fn mit_decodes_and_decrypts_service_ticket_with_pac_from_our_kdc() {
     let krb5 = format!(
         "[libdefaults]\n default_realm = {TEST_REALM}\n dns_lookup_kdc = false\n \
          dns_lookup_realm = false\n[realms]\n {TEST_REALM} = {{\n  kdc = {}:{OUR_PORT}\n }}\n",
-        host()
+        live_host()
     );
-    let (code, out) = run_in(KDC_CONTAINER, &format!("cat > {conf}"), Some(&krb5));
+    let (code, out) = exec_in(KDC_CONTAINER, &format!("cat > {conf}"), Some(&krb5));
     assert_eq!(code, 0, "write krb5.conf: {out}");
     let env = format!("KRB5_CONFIG={conf} KRB5CCNAME=/tmp/cc_pac_live");
-    let (code, out) = run_in(
+    let (code, out) = exec_in(
         KDC_CONTAINER,
         &format!("{env} kinit pacuser@{TEST_REALM}"),
         Some(&format!("{PASSWORD}\n")),
@@ -220,7 +190,7 @@ fn mit_decodes_and_decrypts_service_ticket_with_pac_from_our_kdc() {
     assert_eq!(code, 0, "kinit: {out}");
     // /etc/krb5.keytab holds MIT's HTTP/server.test.realm key, the same
     // `httpsecret` key our KDC serves.
-    let (code, out) = run_in(
+    let (code, out) = exec_in(
         KDC_CONTAINER,
         &format!("{env} kvno -k /etc/krb5.keytab HTTP/server.test.realm@{TEST_REALM}"),
         None,
@@ -234,7 +204,7 @@ fn mit_decodes_and_decrypts_service_ticket_with_pac_from_our_kdc() {
 fn mit_other_realm_accepts_our_pac_and_issues_a_pac_we_can_verify() {
     start_servers();
     // Export the OTHER.REALM service key without changing it.
-    let (code, out) = run_in(
+    let (code, out) = exec_in(
         OTHER_CONTAINER,
         "rm -f /tmp/svc-pac.keytab; kadmin.local -q 'ktadd -norandkey -k /tmp/svc-pac.keytab \
          HTTP/service.other.realm@OTHER.REALM'",

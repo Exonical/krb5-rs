@@ -26,15 +26,13 @@ use crate::protocol::ap::encrypt_ticket_part;
 use crate::types::error_codes::*;
 use crate::types::{
     is_anonymous_name, AsRep, EncAsRepPart, EncKdcRepPart, EncTicketPart, EncryptedData,
-    EncryptionKey, KdcOptions, KdcRep, KdcReq, KerberosFlags, LastReqEntry, PaData, PaDataType,
-    PrincipalName, Realm, Ticket, TicketFlags, TransitedEncoding, ANONYMOUS_REALM,
+    EncryptionKey, KdcOptions, KdcRep, KdcReq, KerberosFlags, LastReqEntry, MessageType, NameType,
+    PaData, PaDataType, PrincipalName, Realm, Ticket, TicketFlags, TransitedEncoding,
+    ANONYMOUS_REALM, PVNO,
 };
 
 /// `KRB5_NT_X500_PRINCIPAL`.
 const NT_X500_PRINCIPAL: i32 = 6;
-
-/// `KRB5_PADATA_PKINIT_KX`.
-const PA_PKINIT_KX: i32 = 147;
 
 /// MIT `get_key_exp` (do_as_req.c:83-91).
 fn key_expiration(entry: &PrincipalEntry) -> Option<i64> {
@@ -120,7 +118,7 @@ impl<S: PrincipalStore> Kdc<S> {
         audited: &mut Option<PrincipalEntry>,
     ) -> Result<Vec<u8>, KdcError> {
         let kdc_time = now.timestamp();
-        if req.msg_type != 10 {
+        if req.msg_type != MessageType::AsReq as i32 {
             return Err(KdcError::generic("VALIDATE_MESSAGE_TYPE"));
         }
 
@@ -173,7 +171,7 @@ impl<S: PrincipalStore> Kdc<S> {
             .padata
             .iter()
             .flatten()
-            .find(|p| p.padata_type == super::s4u::PA_S4U_X509_USER)
+            .find(|p| p.padata_type == PaDataType::S4uX509User as i32)
             .map(|p| p.padata_value.as_ref())
             .filter(|c| !c.is_empty() && cname.name_type == NT_X500_PRINCIPAL);
         let found = match cert {
@@ -198,7 +196,9 @@ impl<S: PrincipalStore> Kdc<S> {
         // client referral if KRB5_KDB_FLAG_REFERRAL_OK (do_as_req.c:575-577,
         // 609-616), with the canonical client in the error (:806).
         if client.realm != server.realm {
-            if !(opts.contains(KdcOptions::CANONICALIZE) || cname.name_type == 10 || cert.is_some())
+            if !(opts.contains(KdcOptions::CANONICALIZE)
+                || cname.name_type == NameType::Enterprise as i32
+                || cert.is_some())
             {
                 return Err(KdcError::new(
                     KDC_ERR_C_PRINCIPAL_UNKNOWN,
@@ -478,7 +478,7 @@ impl<S: PrincipalStore> Kdc<S> {
         let session_key = if anonymous {
             reply_padata.push(pkinit_kx_padata(&session_key, &base_key)?);
             fx_cf2(&session_key, b"PKINIT", &base_key, b"KEYEXCHANGE")
-                .map_err(|_| KdcError::generic("PKINIT_KX"))?
+                .map_err(|e| KdcError::generic_from("PKINIT_KX", e))?
         } else {
             session_key
         };
@@ -528,8 +528,10 @@ impl<S: PrincipalStore> Kdc<S> {
             replaced.is_some() || otp_key.is_some(),
             || {
                 use super::plugins::{kdb_flags, AuthdataRequest, MSG_AS_REQ};
-                // KRB5_NT_ENTERPRISE_PRINCIPAL.
-                let enterprise = body.cname.as_ref().is_some_and(|c| c.name_type == 10);
+                let enterprise = body
+                    .cname
+                    .as_ref()
+                    .is_some_and(|c| c.name_type == NameType::Enterprise as i32);
                 AuthdataRequest {
                     flags: kdb_flags::CLIENT
                         | if canonicalize || enterprise {
@@ -551,8 +553,8 @@ impl<S: PrincipalStore> Kdc<S> {
         )?;
         // check_indicators (do_as_req.c:284-288).
         super::cammac::check_indicators(server.require_auth.as_deref(), &indicators)?;
-        let kvno =
-            i32::try_from(server_key.kvno).map_err(|_| KdcError::generic("FINDING_SERVER_KEY"))?;
+        let kvno = i32::try_from(server_key.kvno)
+            .map_err(|e| KdcError::generic_from("FINDING_SERVER_KEY", e))?;
         ctx.audit_tkt = Some(part.clone());
         let ticket =
             encrypt_ticket_part(&server_key.key, Some(kvno), realm, tkt_sname.clone(), &part)?;
@@ -855,11 +857,11 @@ impl<S: PrincipalStore> Kdc<S> {
                 key_usage::AS_REP_ENCPART,
                 &rasn::der::encode(&enc)?,
             )
-            .map_err(|_| KdcError::generic("ENCRYPT_REPLY"))?;
+            .map_err(|e| KdcError::generic_from("ENCRYPT_REPLY", e))?;
 
         let rep = AsRep(KdcRep {
-            pvno: 5,
-            msg_type: 11,
+            pvno: PVNO,
+            msg_type: MessageType::AsRep as i32,
             padata: Some(outer_padata),
             crealm: outer_crealm,
             cname: outer_cname,
@@ -889,21 +891,22 @@ fn pkinit_kx_padata(
     session: &EncryptionKey,
     reply_key: &EncryptionKey,
 ) -> Result<PaData, KdcError> {
-    let profile = find_etype(reply_key.keytype).map_err(|_| KdcError::generic("PKINIT_KX"))?;
+    let profile =
+        find_etype(reply_key.keytype).map_err(|e| KdcError::generic_from("PKINIT_KX", e))?;
     let cipher = profile
         .encrypt(
             reply_key.key_bytes(),
             key_usage::PA_PKINIT_KX,
             &rasn::der::encode(session)?,
         )
-        .map_err(|_| KdcError::generic("PKINIT_KX"))?;
+        .map_err(|e| KdcError::generic_from("PKINIT_KX", e))?;
     let enc = EncryptedData {
         etype: reply_key.keytype,
         kvno: None,
         cipher: OctetString::from(cipher),
     };
     Ok(PaData {
-        padata_type: PA_PKINIT_KX,
+        padata_type: PaDataType::PkinitKx as i32,
         padata_value: OctetString::from(rasn::der::encode(&enc)?),
     })
 }

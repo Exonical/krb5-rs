@@ -40,7 +40,7 @@ fn supported(etype: i32) -> bool {
 fn derive_cookie_key(tgt_key: &EncryptionKey, client: &[u8]) -> Result<EncryptionKey, KdcError> {
     let mut input = b"COOKIE".to_vec();
     input.extend_from_slice(client);
-    derive_prfplus(tgt_key, &input, 0).map_err(|_| KdcError::generic("COOKIE_KEY"))
+    derive_prfplus(tgt_key, &input, 0).map_err(|e| KdcError::generic_from("COOKIE_KEY", e))
 }
 
 impl CookieState {
@@ -135,7 +135,7 @@ impl CookieState {
         })?;
         let cipher = find_etype(key.keytype)
             .and_then(|p| p.encrypt(key.key_bytes(), KEYUSAGE_PA_FX_COOKIE, &der))
-            .map_err(|_| KdcError::generic("MAKE_COOKIE"))?;
+            .map_err(|e| KdcError::generic_from("MAKE_COOKIE", e))?;
         let mut value = b"MIT1".to_vec();
         value.extend_from_slice(&tgt_key.kvno.to_be_bytes());
         value.extend_from_slice(&cipher);

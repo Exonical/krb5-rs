@@ -15,7 +15,7 @@ use crate::protocol::ap::{ApError, AuthContext, AuthContextFlags, KeySource};
 use crate::types::error_codes::*;
 use crate::types::{
     ApReq, Checksum, CksumType, EncryptedData, EncryptionKey, KdcReq, KrbErrorMsg, KrbFastArmor,
-    KrbFastArmoredRep, KrbFastFinished, KrbFastReq, KrbFastResponse, PaData, PaDataType,
+    KrbFastArmoredRep, KrbFastFinished, KrbFastReq, KrbFastResponse, NameType, PaData, PaDataType,
     PaFxFastReply, PaFxFastRequest, PrincipalName, Ticket,
 };
 use crate::Krb5Error;
@@ -26,8 +26,6 @@ const FAST_ARMOR_AP_REQUEST: i32 = 1;
 const FAST_OPTION_HIDE_CLIENT_NAMES: u32 = 0x4000_0000;
 /// MIT `UNSUPPORTED_CRITICAL_FAST_OPTIONS` (kdc_util.h).
 const UNSUPPORTED_CRITICAL_FAST_OPTIONS: u32 = 0xbfff_0000;
-/// KRB5_NT_WELLKNOWN.
-const NT_WELLKNOWN: i32 = 11;
 
 fn unkeyed_fast_req_cksum() -> KdcError {
     KdcError::new(KDC_ERR_POLICY, "Unkeyed checksum used in fast_req")
@@ -59,7 +57,7 @@ impl KdcFastState {
         match (&self.armor_key, &self.strengthen_key) {
             (Some(_), Some(strengthen)) => {
                 fx_cf2(strengthen, b"strengthenkey", existing, b"replykey")
-                    .map_err(|_| KdcError::generic("FAST_REPLY_KEY"))
+                    .map_err(|e| KdcError::generic_from("FAST_REPLY_KEY", e))
             }
             _ => Ok(existing.clone()),
         }
@@ -84,14 +82,15 @@ impl KdcFastState {
         let strengthen = random_key(reply_etype)?;
         self.strengthen_key = Some(strengthen.clone());
 
-        let profile = find_etype(armor.keytype).map_err(|_| KdcError::generic("FAST_FINISHED"))?;
+        let profile =
+            find_etype(armor.keytype).map_err(|e| KdcError::generic_from("FAST_FINISHED", e))?;
         let ticket_der = rasn::der::encode(ticket)?;
         let ticket_checksum = Checksum {
             cksumtype: profile.checksum_type(),
             checksum: OctetString::from(
                 profile
                     .checksum(armor.key_bytes(), key_usage::FAST_FINISHED, &ticket_der)
-                    .map_err(|_| KdcError::generic("FAST_FINISHED"))?,
+                    .map_err(|e| KdcError::generic_from("FAST_FINISHED", e))?,
             ),
         };
         let response = KrbFastResponse {
@@ -116,14 +115,15 @@ fn encrypt_fast_reply(
     armor_key: &EncryptionKey,
     response: &KrbFastResponse,
 ) -> Result<PaData, KdcError> {
-    let profile = find_etype(armor_key.keytype).map_err(|_| KdcError::generic("FAST_ENCRYPT"))?;
+    let profile =
+        find_etype(armor_key.keytype).map_err(|e| KdcError::generic_from("FAST_ENCRYPT", e))?;
     let cipher = profile
         .encrypt(
             armor_key.key_bytes(),
             key_usage::FAST_REP,
             &rasn::der::encode(response)?,
         )
-        .map_err(|_| KdcError::generic("FAST_ENCRYPT"))?;
+        .map_err(|e| KdcError::generic_from("FAST_ENCRYPT", e))?;
     let reply = PaFxFastReply::ArmoredData(KrbFastArmoredRep {
         enc_fast_rep: EncryptedData {
             etype: armor_key.keytype,
@@ -170,7 +170,7 @@ pub(crate) fn anonymous_client() -> Result<(String, PrincipalName), KdcError> {
     Ok((
         "WELLKNOWN:ANONYMOUS".to_string(),
         PrincipalName {
-            name_type: NT_WELLKNOWN,
+            name_type: NameType::Wellknown as i32,
             name_string: vec![general_string("WELLKNOWN")?, general_string("ANONYMOUS")?],
         },
     ))
@@ -255,7 +255,8 @@ impl<S: PrincipalStore> Kdc<S> {
                 Krb5Error::Ap(a) => KdcError::new(super::error::ap_error_code(a), "FIND_FAST"),
                 _ => KdcError::generic("FIND_FAST"),
             })?;
-        let ap: ApReq = rasn::der::decode(ap_bytes).map_err(|_| KdcError::generic("FIND_FAST"))?;
+        let ap: ApReq =
+            rasn::der::decode(ap_bytes).map_err(|e| KdcError::generic_from("FIND_FAST", e))?;
         let local_tgs = krbtgt_name(&self.config.realm)?;
         if !names_equal(&local_tgs, &ap.ticket.sname) {
             return Err(KdcError::new(
@@ -268,7 +269,7 @@ impl<S: PrincipalStore> Kdc<S> {
             .subkey
             .ok_or_else(|| KdcError::new(KDC_ERR_POLICY, "ap-request armor without subkey"))?;
         fx_cf2(&subkey, b"subkeyarmor", &rd.ticket.key, b"ticketarmor")
-            .map_err(|_| KdcError::generic("FIND_FAST"))
+            .map_err(|e| KdcError::generic_from("FIND_FAST", e))
     }
 
     /// `kdc_find_fast` (MIT fast_util.c:126-247). Returns the inner request
@@ -287,7 +288,7 @@ impl<S: PrincipalStore> Kdc<S> {
         };
         let PaFxFastRequest::ArmoredData(armored) =
             rasn::der::decode(fast_pa.padata_value.as_ref())
-                .map_err(|_| KdcError::generic(STATUS))?;
+                .map_err(|e| KdcError::generic_from(STATUS, e))?;
 
         let mut armor_key = None;
         if let Some(armor) = &armored.armor {
@@ -313,7 +314,7 @@ impl<S: PrincipalStore> Kdc<S> {
             armor_key = match (inputs.tgs_subkey, inputs.tgs_session) {
                 (Some(subkey), Some(session)) => Some(
                     fx_cf2(subkey, b"subkeyarmor", session, b"ticketarmor")
-                        .map_err(|_| KdcError::generic(STATUS))?,
+                        .map_err(|e| KdcError::generic_from(STATUS, e))?,
                 ),
                 _ => {
                     return Err(KdcError::new(
@@ -331,7 +332,8 @@ impl<S: PrincipalStore> Kdc<S> {
             nonce: req.req_body.nonce,
         });
 
-        let profile = find_etype(armor_key.keytype).map_err(|_| KdcError::generic(STATUS))?;
+        let profile =
+            find_etype(armor_key.keytype).map_err(|e| KdcError::generic_from(STATUS, e))?;
         if armored.enc_fast_req.etype != armor_key.keytype {
             return Err(KdcError::generic(STATUS));
         }
@@ -343,7 +345,7 @@ impl<S: PrincipalStore> Kdc<S> {
             )
             .map_err(|_| KdcError::new(KRB_AP_ERR_BAD_INTEGRITY, STATUS))?;
         let fast_req: KrbFastReq =
-            rasn::der::decode(&plain).map_err(|_| KdcError::generic(STATUS))?;
+            rasn::der::decode(&plain).map_err(|e| KdcError::generic_from(STATUS, e))?;
 
         // krb5_c_verify_checksum + krb5_c_is_keyed_cksum (:207-224).
         let cksum = &armored.req_checksum;
@@ -634,23 +636,15 @@ mod tests {
             fast_options: 0,
             nonce: 99,
         };
-        let inner = KrbErrorMsg {
-            pvno: 5,
-            msg_type: 30,
-            ctime: None,
-            cusec: None,
-            stime: Utc::now().fixed_offset(),
-            susec: 0,
-            error_code: 25,
-            crealm: None,
-            cname: None,
-            realm: general_string(REALM).expect("realm"),
-            sname: krbtgt_name(REALM).expect("sname"),
-            e_text: None,
-            e_data: None,
-        };
+        let inner = KrbErrorMsg::new(
+            25,
+            general_string(REALM).expect("realm"),
+            krbtgt_name(REALM).expect("sname"),
+            Utc::now().fixed_offset(),
+            0,
+        );
         let hint = PaData {
-            padata_type: 133,
+            padata_type: PaDataType::FxCookie as i32,
             padata_value: OctetString::from(b"MIT".to_vec()),
         };
         let der = wrap_error(&state, &inner, vec![hint]).expect("wrap");

@@ -23,18 +23,19 @@ pub const TOKEN_ENCRYPTED: u8 = 1 << 6;
 pub const TOKEN_SEND_MIC: u8 = 1 << 7;
 
 /// `send_token`: a flags byte (omitted when zero, the version 1 format), a
-/// four-byte big-endian length and the token.
-pub fn send_token(s: &mut impl Write, flags: u8, tok: &[u8]) -> std::io::Result<()> {
-    let len = u32::try_from(tok.len())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "token too long"))?;
+/// four-byte big-endian length and the token. Errors carry MIT's
+/// "sending token" context.
+pub fn send_token(s: &mut impl Write, flags: u8, tok: &[u8]) -> Result<(), String> {
+    let len = u32::try_from(tok.len()).map_err(|_| "sending token length: token too long")?;
     let mut buf = Vec::with_capacity(5 + tok.len());
     if flags != 0 {
         buf.push(flags);
     }
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(tok);
-    s.write_all(&buf)?;
-    s.flush()
+    s.write_all(&buf)
+        .and_then(|()| s.flush())
+        .map_err(|e| format!("sending token: {e}"))
 }
 
 /// `recv_token`: a zero flags byte is the first byte of a version 1
@@ -205,5 +206,12 @@ mod tests {
         send_token(&mut v, 0, b"xy").unwrap();
         assert_eq!(v, b"\0\0\0\x02xy");
         assert_eq!(recv_token(&mut v.as_slice()).unwrap(), (0, b"xy".to_vec()));
+    }
+
+    #[test]
+    fn send_error_context() {
+        let mut short = [0u8; 2];
+        let e = send_token(&mut &mut short[..], TOKEN_DATA, b"abc").unwrap_err();
+        assert!(e.starts_with("sending token: "), "{e}");
     }
 }

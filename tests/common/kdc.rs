@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use krb5_rs::protocol::{
@@ -139,7 +139,7 @@ pub fn get_service_ticket(
 }
 
 // ---------------------------------------------------------------------------
-// podman wrappers (ccache_keytab_live)
+// container CLI wrappers
 
 /// Container CLI: `CONTAINER_CLI` (e.g. `docker` in CI), default `podman`.
 pub fn container_cli() -> String {
@@ -151,6 +151,40 @@ pub fn pod(args: &[&str]) -> std::process::Output {
         .args(args)
         .output()
         .expect("container CLI")
+}
+
+/// Address the container uses to reach the host. On a podman WSL machine
+/// `host.containers.internal` is the VM bridge, so default to the gvproxy
+/// host alias; override with `KDC_LIVE_HOST`.
+pub fn live_host() -> String {
+    std::env::var("KDC_LIVE_HOST").unwrap_or_else(|_| "192.168.127.254".into())
+}
+
+/// Run `cmd` via `bash -c` in `container`, feeding optional `stdin`.
+/// Returns (exit status, stdout + stderr); a missing status maps to -1.
+pub fn exec_in(container: &str, cmd: &str, stdin: Option<&str>) -> (i32, String) {
+    let mut child = Command::new(container_cli())
+        .args(["exec", "-i", container, "bash", "-c", cmd])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("container exec");
+    {
+        let mut pipe = child.stdin.take().expect("stdin");
+        if let Some(s) = stdin {
+            pipe.write_all(s.as_bytes()).expect("write stdin");
+        }
+    }
+    let out = child.wait_with_output().expect("wait");
+    (
+        out.status.code().unwrap_or(-1),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
 }
 
 pub fn exec_kdc(cmd: &str) -> String {

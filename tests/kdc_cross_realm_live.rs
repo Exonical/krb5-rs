@@ -7,8 +7,7 @@
 //! Requires podman + both compose containers. Run with:
 //!   cargo test --all-features --test kdc_cross_realm_live -- --ignored --test-threads=1
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use krb5_rs::kdc::{serve_tcp, serve_udp, Kdc, KdcConfig, MemoryStore, PrincipalAttributes};
@@ -19,7 +18,7 @@ use tokio::net::{TcpListener, UdpSocket};
 
 #[path = "common/mod.rs"]
 mod common;
-use common::kdc::container_cli;
+use common::kdc::{container_cli, exec_in, live_host};
 
 const OTHER_CONTAINER: &str = "krb5-rs-kdc-other-1";
 const REALM: &str = "TEST.REALM";
@@ -29,10 +28,6 @@ const USER_PASSWORD: &str = "cross-user-password";
 const OTHER_USER_PASSWORD: &str = "other-user-password";
 const TRUST_PASSWORD: &str = "crosstrust";
 const KEYTAB_IN_CONTAINER: &str = "/tmp/cross-test-service.keytab";
-
-fn host() -> String {
-    std::env::var("KDC_LIVE_HOST").unwrap_or_else(|_| "192.168.127.254".into())
-}
 
 fn tgs(instance: &str) -> PrincipalName {
     PrincipalName::new_srv_inst("krbtgt", instance)
@@ -119,31 +114,6 @@ fn live() -> &'static Live {
     })
 }
 
-fn run(cmd: &str, stdin: Option<&str>) -> (i32, String) {
-    let mut child = Command::new(container_cli())
-        .args(["exec", "-i", OTHER_CONTAINER, "bash", "-c", cmd])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("container exec");
-    {
-        let mut pipe = child.stdin.take().expect("stdin");
-        if let Some(s) = stdin {
-            pipe.write_all(s.as_bytes()).expect("write stdin");
-        }
-    }
-    let out = child.wait_with_output().expect("wait");
-    (
-        out.status.code().unwrap_or(-1),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    )
-}
-
 const CONF: &str = "/tmp/cross-krb5.conf";
 const CONF_MISMAPPED: &str = "/tmp/cross-krb5-mismapped.conf";
 
@@ -156,9 +126,13 @@ fn write_mismapped_conf() {
          dns_lookup_realm = false\n dns_canonicalize_hostname = false\n[realms]\n {REALM} = {{\n  \
          kdc = {}:{PORT}\n }}\n {OTHER_REALM} = {{\n  kdc = 127.0.0.1:88\n }}\n[domain_realm]\n \
          .test.realm = {OTHER_REALM}\n .other.realm = {REALM}\n",
-        host()
+        live_host()
     );
-    let (code, out) = run(&format!("cat > {CONF_MISMAPPED}"), Some(&conf));
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
+        &format!("cat > {CONF_MISMAPPED}"),
+        Some(&conf),
+    );
     assert_eq!(code, 0, "write krb5.conf: {out}");
 }
 
@@ -169,19 +143,20 @@ fn write_conf() {
          dns_lookup_realm = false\n forwardable = true\n[realms]\n {REALM} = {{\n  kdc = {}:{PORT}\n }}\n \
          {OTHER_REALM} = {{\n  kdc = 127.0.0.1:88\n }}\n[domain_realm]\n .test.realm = {REALM}\n \
          test.realm = {REALM}\n .other.realm = {OTHER_REALM}\n other.realm = {OTHER_REALM}\n",
-        host()
+        live_host()
     );
-    let (code, out) = run(&format!("cat > {CONF}"), Some(&conf));
+    let (code, out) = exec_in(OTHER_CONTAINER, &format!("cat > {CONF}"), Some(&conf));
     assert_eq!(code, 0, "write krb5.conf: {out}");
-    let (code, out) = run(
-        &format!("timeout 5 bash -c 'echo > /dev/tcp/{}/{PORT}'", host()),
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
+        &format!("timeout 5 bash -c 'echo > /dev/tcp/{}/{PORT}'", live_host()),
         None,
     );
     assert_eq!(
         code,
         0,
         "container cannot reach {}:{PORT} ({out}); a host firewall rule may be required",
-        host()
+        live_host()
     );
 }
 
@@ -206,12 +181,14 @@ fn copy_keytab_in() {
 fn mit_kinit_on_our_realm_then_kvno_in_other_realm_uses_our_cross_realm_tgt() {
     write_conf();
     let e = env("/tmp/cc_cross_a");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} kinit tuser@{REALM}"),
         Some(&format!("{USER_PASSWORD}\n")),
     );
     assert_eq!(code, 0, "kinit: {out}");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} KRB5_TRACE=/dev/stderr kvno HTTP/service.other.realm@{OTHER_REALM}"),
         None,
     );
@@ -220,7 +197,7 @@ fn mit_kinit_on_our_realm_then_kvno_in_other_realm_uses_our_cross_realm_tgt() {
         out.contains(&format!("HTTP/service.other.realm@{OTHER_REALM}: kvno = 1")),
         "{out}"
     );
-    let (_, klist) = run(&format!("{e} klist"), None);
+    let (_, klist) = exec_in(OTHER_CONTAINER, &format!("{e} klist"), None);
     assert!(
         klist.contains(&format!("krbtgt/{OTHER_REALM}@{REALM}")),
         "{klist}"
@@ -236,18 +213,20 @@ fn mit_kinit_on_our_realm_then_kvno_in_other_realm_uses_our_cross_realm_tgt() {
 fn mit_kvno_canonicalize_follows_our_referral_to_the_other_realm() {
     write_mismapped_conf();
     let e = format!("KRB5_CONFIG={CONF_MISMAPPED} KRB5CCNAME=/tmp/cc_cross_ref");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} kinit tuser@{REALM}"),
         Some(&format!("{USER_PASSWORD}\n")),
     );
     assert_eq!(code, 0, "kinit: {out}");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} KRB5_TRACE=/dev/stderr kvno -C -S HTTP service.other.realm"),
         None,
     );
     assert_eq!(code, 0, "kvno -C -S: {out}");
     assert!(out.contains("referrals on"), "{out}");
-    let (_, klist) = run(&format!("{e} klist"), None);
+    let (_, klist) = exec_in(OTHER_CONTAINER, &format!("{e} klist"), None);
     // MIT caches the referred ticket under the requested name and records
     // the canonical server.
     assert!(
@@ -259,11 +238,13 @@ fn mit_kvno_canonicalize_follows_our_referral_to_the_other_realm() {
 }
 
 fn ensure_other_user() {
-    let (_, _) = run(
+    let (_, _) = exec_in(
+        OTHER_CONTAINER,
         "kadmin.local -q 'delprinc -force otheruser@OTHER.REALM'",
         None,
     );
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         "kadmin.local -q 'addprinc otheruser@OTHER.REALM'",
         Some(&format!("{OTHER_USER_PASSWORD}\n{OTHER_USER_PASSWORD}\n")),
     );
@@ -274,7 +255,8 @@ fn other_user_login(cc: &str, conf: &str) -> String {
     write_mismapped_conf();
     ensure_other_user();
     let e = format!("KRB5_CONFIG={conf} KRB5CCNAME={cc}");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} kinit otheruser@{OTHER_REALM}"),
         Some(&format!("{OTHER_USER_PASSWORD}\n")),
     );
@@ -286,7 +268,8 @@ fn other_user_login(cc: &str, conf: &str) -> String {
 #[ignore = "requires podman + MIT client containers"]
 fn our_kdc_accepts_mit_cross_realm_tgt_and_service_ticket_decrypts_with_keytab() {
     let e = other_user_login("/tmp/cc_cross_b", CONF);
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} KRB5_TRACE=/dev/stderr kvno HTTP/server.test.realm@{REALM}"),
         None,
     );
@@ -297,7 +280,8 @@ fn our_kdc_accepts_mit_cross_realm_tgt_and_service_ticket_decrypts_with_keytab()
     );
 
     copy_keytab_in();
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} kvno -k {KEYTAB_IN_CONTAINER} HTTP/server.test.realm@{REALM}"),
         None,
     );
@@ -309,12 +293,13 @@ fn our_kdc_accepts_mit_cross_realm_tgt_and_service_ticket_decrypts_with_keytab()
 #[ignore = "requires podman + MIT client containers"]
 fn mit_referral_to_our_realm_is_accepted_by_our_kdc() {
     let e = other_user_login("/tmp/cc_cross_b_ref", CONF_MISMAPPED);
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} KRB5_TRACE=/dev/stderr kvno -C -S HTTP server.test.realm"),
         None,
     );
     assert_eq!(code, 0, "kvno -C: {out}");
-    let (_, klist) = run(&format!("{e} klist"), None);
+    let (_, klist) = exec_in(OTHER_CONTAINER, &format!("{e} klist"), None);
     assert!(
         klist.contains(&format!("HTTP/server.test.realm@{REALM}")),
         "{klist}"

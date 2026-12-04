@@ -9,7 +9,7 @@ use crate::protocol::ap::KeySource;
 use crate::protocol::{
     AsExchange, AsExchangeConfig, Credential, StepResult, TgsExchange, TgsOptions, TgsStepResult,
 };
-use crate::types::{Checksum, EncryptionKey, KrbErrorMsg, PrincipalName};
+use crate::types::{Checksum, EncryptionKey, KrbErrorMsg, NameType, PrincipalName};
 
 use super::krb5::{
     AcceptStep, ChannelBindings, InitStep, Krb5Acceptor, Krb5Context, Krb5Initiator, MECH_IAKERB,
@@ -164,7 +164,7 @@ fn is_krb_error(msg: &[u8]) -> bool {
 /// the anonymous principal when the acceptor has no name.
 fn mk_error(code: i32, server: Option<(&PrincipalName, &str)>) -> Result<Vec<u8>, Krb5Error> {
     let anon = PrincipalName {
-        name_type: 11,
+        name_type: NameType::Wellknown as i32,
         name_string: vec![
             rasn::types::GeneralString::from_bytes(b"WELLKNOWN").expect("ascii"),
             rasn::types::GeneralString::from_bytes(b"ANONYMOUS").expect("ascii"),
@@ -177,22 +177,9 @@ fn mk_error(code: i32, server: Option<(&PrincipalName, &str)>) -> Result<Vec<u8>
     let epoch = chrono::DateTime::from_timestamp(0, 0)
         .expect("epoch")
         .fixed_offset();
-    let err = KrbErrorMsg {
-        pvno: 5,
-        msg_type: 30,
-        ctime: None,
-        cusec: None,
-        stime: epoch,
-        susec: 0,
-        error_code: code,
-        crealm: None,
-        cname: None,
-        realm: rasn::types::GeneralString::from_bytes(realm.as_bytes())
-            .map_err(|e| Krb5Error::Protocol(e.to_string()))?,
-        sname,
-        e_text: None,
-        e_data: None,
-    };
+    let realm = rasn::types::GeneralString::from_bytes(realm.as_bytes())
+        .map_err(|e| Krb5Error::Protocol(e.to_string()))?;
+    let err = KrbErrorMsg::new(code, realm, sname, epoch, 0);
     rasn::der::encode(&err).map_err(|e| Krb5Error::Protocol(e.to_string()))
 }
 

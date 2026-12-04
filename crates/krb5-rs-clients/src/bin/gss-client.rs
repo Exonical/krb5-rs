@@ -297,7 +297,7 @@ fn establish(o: &Opts, env: &Env, s: &mut TcpStream) -> Result<(Krb5Context, Str
     let (server, srealm) = sname_to_principal(&env.rt, &env.profile, hostpart, svc);
     let mut init = initiator(o, env, server.clone(), &srealm)?;
     if !o.v1 {
-        send_token(s, TOKEN_NOOP | TOKEN_CONTEXT_NEXT, &[]).map_err(|_| ())?;
+        send_token(s, TOKEN_NOOP | TOKEN_CONTEXT_NEXT, &[]).map_err(|e| eprintln!("{e}"))?;
     }
     let ctx_flag = if o.v1 { 0 } else { TOKEN_CONTEXT };
     let mut input: Option<Vec<u8>> = None;
@@ -316,7 +316,7 @@ fn establish(o: &Opts, env: &Env, s: &mut TcpStream) -> Result<(Krb5Context, Str
                 print!("Sending init_sec_context token (size={})...", t.len());
                 let _ = out().flush();
             }
-            send_token(s, ctx_flag, &t).map_err(|_| ())?;
+            send_token(s, ctx_flag, &t).map_err(|e| eprintln!("{e}"))?;
         }
         if !cont {
             if o.verbose {
@@ -377,8 +377,8 @@ fn call_server(o: &Opts, env: &Env, mcount: u32) -> Result<(), ()> {
             }
         }
         ctx = Some(c);
-    } else if send_token(&mut s, TOKEN_NOOP, &[]).is_err() {
-        return Err(());
+    } else {
+        send_token(&mut s, TOKEN_NOOP, &[]).map_err(|e| eprintln!("{e}"))?;
     }
     for _ in 0..mcount {
         let body = match (&mut ctx, o.wrap) {
@@ -397,7 +397,7 @@ fn call_server(o: &Opts, env: &Env, mcount: u32) -> Result<(), ()> {
         if o.mic {
             flags |= TOKEN_SEND_MIC;
         }
-        send_token(&mut s, if o.v1 { 0 } else { flags }, &body).map_err(|_| ())?;
+        send_token(&mut s, if o.v1 { 0 } else { flags }, &body).map_err(|e| eprintln!("{e}"))?;
         let (_, reply) = recv_token(&mut s).map_err(|e| println!("{e}"))?;
         match (&mut ctx, o.mic) {
             (Some(c), true) => {
@@ -415,7 +415,9 @@ fn call_server(o: &Opts, env: &Env, mcount: u32) -> Result<(), ()> {
         }
     }
     if !o.v1 {
-        let _ = send_token(&mut s, TOKEN_NOOP, &[]);
+        if let Err(e) = send_token(&mut s, TOKEN_NOOP, &[]) {
+            eprintln!("{e}");
+        }
     }
     Ok(())
 }
