@@ -25,6 +25,9 @@ pub(crate) struct KdcError {
     /// `e_data` is a METHOD-DATA list that goes on the wire as TYPED-DATA
     /// unless the error is armored (MIT `typed_e_data`, do_as_req.c:811-816).
     pub typed_e_data: bool,
+    /// The underlying cause, for logs and request summaries only; never
+    /// encoded in the KRB-ERROR.
+    pub detail: Option<String>,
 }
 
 impl KdcError {
@@ -35,12 +38,24 @@ impl KdcError {
             e_text: Some(text.to_string()),
             e_data: None,
             typed_e_data: false,
+            detail: None,
         }
     }
 
     /// `KRB_ERR_GENERIC` with a status string.
     pub(crate) fn generic(text: &str) -> Self {
         Self::new(KRB_ERR_GENERIC, text)
+    }
+
+    /// [`KdcError::generic`] keeping `cause` as the [`KdcError::detail`].
+    pub(crate) fn generic_from(text: &str, cause: impl std::fmt::Display) -> Self {
+        Self::generic(text).with_detail(cause)
+    }
+
+    /// Record `cause` as the [`KdcError::detail`].
+    pub(crate) fn with_detail(mut self, cause: impl std::fmt::Display) -> Self {
+        self.detail = Some(cause.to_string());
+        self
     }
 
     /// Attach e-data.
@@ -65,17 +80,19 @@ impl KdcError {
 }
 
 impl From<rasn::error::EncodeError> for KdcError {
-    fn from(_: rasn::error::EncodeError) -> Self {
-        Self::generic("ENCODE_FAILURE")
+    fn from(e: rasn::error::EncodeError) -> Self {
+        Self::generic_from("ENCODE_FAILURE", e)
     }
 }
 
 impl From<Krb5Error> for KdcError {
     fn from(e: Krb5Error) -> Self {
+        let detail = e.to_string();
         match e {
             Krb5Error::Ap(a) => Self::new(ap_error_code(a), "AP_ERROR"),
             _ => Self::generic("INTERNAL_ERROR"),
         }
+        .with_detail(detail)
     }
 }
 
@@ -122,7 +139,7 @@ pub(crate) struct Failure {
 
 /// Convert text to a GeneralString.
 pub(crate) fn general_string(s: &str) -> Result<GeneralString, KdcError> {
-    GeneralString::from_bytes(s.as_bytes()).map_err(|_| KdcError::generic("INVALID_STRING"))
+    GeneralString::from_bytes(s.as_bytes()).map_err(|e| KdcError::generic_from("INVALID_STRING", e))
 }
 
 /// `krbtgt/REALM` (name type NT-SRV-INST).
@@ -167,20 +184,30 @@ pub(crate) fn build_krb_error(err: &KdcError, ctx: &ErrorContext, now: DateTime<
             .and_then(|d| rasn::der::decode(d).ok())
             .unwrap_or_default();
         let inner = make(ctx.crealm.as_deref(), ctx.cname.as_ref(), None);
-        if let Ok(outer) = super::fast::wrap_error(state, &inner, in_padata) {
-            e_data = Some(outer);
-            if state.hide_client() && cname.is_some() {
-                if let Ok((realm, name)) = super::fast::anonymous_client() {
-                    crealm = Some(realm);
-                    cname = Some(name);
+        match super::fast::wrap_error(state, &inner, in_padata) {
+            Ok(outer) => {
+                e_data = Some(outer);
+                if state.hide_client() && cname.is_some() {
+                    if let Ok((realm, name)) = super::fast::anonymous_client() {
+                        crealm = Some(realm);
+                        cname = Some(name);
+                    }
                 }
             }
+            Err(e) => tracing::warn!(
+                code = err.code,
+                detail = e.detail.as_deref().or(e.e_text.as_deref()),
+                "FAST: cannot armor KRB-ERROR, sending it unarmored"
+            ),
         }
     }
     if err.typed_e_data && ctx.fast.as_ref().is_none_or(|s| s.armor_key.is_none()) {
         e_data = err.e_data.as_deref().and_then(typed_data_from_method_data);
     }
-    rasn::der::encode(&make(crealm.as_deref(), cname.as_ref(), e_data)).unwrap_or_default()
+    rasn::der::encode(&make(crealm.as_deref(), cname.as_ref(), e_data)).unwrap_or_else(|e| {
+        tracing::warn!(code = err.code, detail = %e, "cannot encode KRB-ERROR, sending no reply");
+        Vec::new()
+    })
 }
 
 /// TYPED-DATA element: `{ data-type [0], data-value [1] }`.
@@ -244,6 +271,47 @@ mod tests {
         let got: KrbErrorMsg = rasn::der::decode(&der).expect("decode");
         assert_eq!(got.stime.timestamp_subsec_nanos(), 0);
         assert_eq!(got.susec, 731_854);
+    }
+
+    #[test]
+    fn from_krb5_error_keeps_the_cause_as_detail() {
+        let e = KdcError::from(Krb5Error::Crypto("bad padding".into()));
+        assert_eq!(
+            (e.code, e.e_text.as_deref()),
+            (KRB_ERR_GENERIC, Some("INTERNAL_ERROR"))
+        );
+        assert!(e
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("bad padding")));
+        let e = KdcError::from(Krb5Error::Ap(ApError::Skew));
+        assert_eq!((e.code, e.e_text.as_deref()), (37, Some("AP_ERROR")));
+        assert!(e.detail.is_some());
+    }
+
+    #[test]
+    fn detail_is_not_encoded() {
+        let ctx = ErrorContext {
+            realm: "R".into(),
+            sname: krbtgt_name("R").expect("name"),
+            crealm: None,
+            cname: None,
+            fast: None,
+            audit_req: None,
+            s4u2self_user: None,
+            audit_tkt: None,
+            audit_second: None,
+            audit_s4u_user: None,
+            audit_stage: crate::kdc::plugins::AuditStage::AuthnReqCl,
+        };
+        let now = Utc::now();
+        let plain = KdcError::generic("HANDLE_AUTHDATA");
+        let detailed = KdcError::generic_from("HANDLE_AUTHDATA", "Io: backend down");
+        assert_eq!(detailed.detail.as_deref(), Some("Io: backend down"));
+        assert_eq!(
+            build_krb_error(&detailed, &ctx, now),
+            build_krb_error(&plain, &ctx, now)
+        );
     }
 
     #[test]

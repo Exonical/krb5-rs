@@ -1266,6 +1266,9 @@ async fn run(
     let logger: RequestLogger = Arc::new(move |summary, peer| {
         request_metrics.record_request(summary);
         info!(target: "request", "{}", summary.log_line(peer));
+        if let Some(detail) = &summary.error_detail {
+            info!(target: "request", "{peer}: error detail: {detail}");
+        }
     });
     let options = ServeOptions {
         logger: Some(logger),

@@ -316,6 +316,14 @@ impl<S: PrincipalStore> KdcBuilder<S> {
     }
 }
 
+/// What a processed request leaves for the request log besides its reply.
+struct Logged {
+    /// The issued ticket's authtime and session enctype.
+    issued: Option<(i64, i32)>,
+    /// The failure's [`KdcError::detail`].
+    detail: Option<String>,
+}
+
 impl<S: PrincipalStore> Kdc<S> {
     /// Create a KDC. The store must hold `krbtgt/REALM@REALM`. Equivalent to
     /// `Kdc::builder(config, store).build()`.
@@ -393,19 +401,38 @@ impl<S: PrincipalStore> Kdc<S> {
         self.handle_logged(request, now, peer).await.0
     }
 
-    /// [`Kdc::handle_from_at`], plus the issued ticket's authtime and
-    /// session enctype for the request log.
+    /// [`Kdc::handle_from_at`], plus what the request log needs beyond the
+    /// reply.
     async fn handle_logged(
         &self,
         request: &[u8],
         now: DateTime<Utc>,
         peer: Option<std::net::SocketAddr>,
-    ) -> (Vec<u8>, Option<(i64, i32)>) {
+    ) -> (Vec<u8>, Logged) {
         match self.dispatch(request, now, peer).await {
-            Ok(issued) => issued,
+            Ok((reply, issued)) => (
+                reply,
+                Logged {
+                    issued,
+                    detail: None,
+                },
+            ),
             // A discarded request gets no reply (do_as_req.c:372).
-            Err(f) if f.err.code == securid_sam2::KDC_ERR_DISCARD => (Vec::new(), None),
-            Err(f) => (build_krb_error(&f.err, &f.ctx, now), None),
+            Err(f) => {
+                let reply = if f.err.code == securid_sam2::KDC_ERR_DISCARD {
+                    Vec::new()
+                } else {
+                    build_krb_error(&f.err, &f.ctx, now)
+                };
+                let detail = f.err.detail;
+                (
+                    reply,
+                    Logged {
+                        issued: None,
+                        detail,
+                    },
+                )
+            }
         }
     }
 
@@ -453,14 +480,14 @@ impl<S: PrincipalStore> Kdc<S> {
         #[cfg(feature = "tokio")]
         let timer = std::sync::Arc::new(AtomicU64::new(0));
         #[cfg(feature = "tokio")]
-        let (reply, issued) = STORE_TIME_NANOS
+        let (reply, logged) = STORE_TIME_NANOS
             .scope(
                 std::sync::Arc::clone(&timer),
                 self.handle_logged(request, now, peer),
             )
             .await;
         #[cfg(not(feature = "tokio"))]
-        let (reply, issued) = self.handle_logged(request, now, peer).await;
+        let (reply, logged) = self.handle_logged(request, now, peer).await;
         if reply.is_empty() {
             // finish_dispatch_cache (dispatch.c:76-79) keeps the null entry
             // of a discarded request, so its retransmits are dropped too.
@@ -470,9 +497,13 @@ impl<S: PrincipalStore> Kdc<S> {
         }
         let reply = datagram(reply);
         let mut summary = RequestSummary::new(request, &reply, transport);
-        if let (Outcome::Issued, Some((authtime, ses))) = (&summary.outcome, issued) {
-            summary.authtime = Some(authtime);
-            summary.session_etype = Some(ses);
+        match (&summary.outcome, logged.issued) {
+            (Outcome::Issued, Some((authtime, ses))) => {
+                summary.authtime = Some(authtime);
+                summary.session_etype = Some(ses);
+            }
+            (Outcome::Error { .. }, _) => summary.error_detail = logged.detail,
+            _ => {}
         }
         #[cfg(feature = "tokio")]
         let summary = {
@@ -492,6 +523,7 @@ impl<S: PrincipalStore> Kdc<S> {
             e_text: None,
             e_data: None,
             typed_e_data: false,
+            detail: None,
         };
         build_krb_error(&err, &self.local_context(), now)
     }
@@ -514,11 +546,11 @@ impl<S: PrincipalStore> Kdc<S> {
         let (decoded, is_as): (KdcReq, bool) = match request.first() {
             Some(&TAG_TGS_REQ) => match rasn::der::decode::<TgsReq>(request) {
                 Ok(r) => (r.0, false),
-                Err(_) => return Err(fail(KdcError::generic("ASN1_DECODE"), &local)),
+                Err(e) => return Err(fail(KdcError::generic_from("ASN1_DECODE", e), &local)),
             },
             Some(&TAG_AS_REQ) => match rasn::der::decode::<AsReq>(request) {
                 Ok(r) => (r.0, true),
-                Err(_) => return Err(fail(KdcError::generic("ASN1_DECODE"), &local)),
+                Err(e) => return Err(fail(KdcError::generic_from("ASN1_DECODE", e), &local)),
             },
             _ => {
                 return Err(fail(
@@ -904,7 +936,7 @@ fn random_key(etype: i32) -> Result<EncryptionKey, KdcError> {
         find_etype(etype).map_err(|_| KdcError::new(KDC_ERR_ETYPE_NOSUPP, "BAD_ETYPE"))?;
     let key = profile
         .random_to_key(&generate_random(profile.key_bytes()))
-        .map_err(|_| KdcError::generic("RANDOM_KEY"))?;
+        .map_err(|e| KdcError::generic_from("RANDOM_KEY", e))?;
     Ok(EncryptionKey::new(etype, key.to_vec()))
 }
 

@@ -481,7 +481,7 @@ impl<S: PrincipalStore> Kdc<S> {
         let session_key = if anonymous {
             reply_padata.push(pkinit_kx_padata(&session_key, &base_key)?);
             fx_cf2(&session_key, b"PKINIT", &base_key, b"KEYEXCHANGE")
-                .map_err(|_| KdcError::generic("PKINIT_KX"))?
+                .map_err(|e| KdcError::generic_from("PKINIT_KX", e))?
         } else {
             session_key
         };
@@ -556,8 +556,8 @@ impl<S: PrincipalStore> Kdc<S> {
         )?;
         // check_indicators (do_as_req.c:284-288).
         super::cammac::check_indicators(server.require_auth.as_deref(), &indicators)?;
-        let kvno =
-            i32::try_from(server_key.kvno).map_err(|_| KdcError::generic("FINDING_SERVER_KEY"))?;
+        let kvno = i32::try_from(server_key.kvno)
+            .map_err(|e| KdcError::generic_from("FINDING_SERVER_KEY", e))?;
         ctx.audit_tkt = Some(part.clone());
         let ticket =
             encrypt_ticket_part(&server_key.key, Some(kvno), realm, tkt_sname.clone(), &part)?;
@@ -860,7 +860,7 @@ impl<S: PrincipalStore> Kdc<S> {
                 key_usage::AS_REP_ENCPART,
                 &rasn::der::encode(&enc)?,
             )
-            .map_err(|_| KdcError::generic("ENCRYPT_REPLY"))?;
+            .map_err(|e| KdcError::generic_from("ENCRYPT_REPLY", e))?;
 
         let rep = AsRep(KdcRep {
             pvno: PVNO,
@@ -894,14 +894,15 @@ fn pkinit_kx_padata(
     session: &EncryptionKey,
     reply_key: &EncryptionKey,
 ) -> Result<PaData, KdcError> {
-    let profile = find_etype(reply_key.keytype).map_err(|_| KdcError::generic("PKINIT_KX"))?;
+    let profile =
+        find_etype(reply_key.keytype).map_err(|e| KdcError::generic_from("PKINIT_KX", e))?;
     let cipher = profile
         .encrypt(
             reply_key.key_bytes(),
             key_usage::PA_PKINIT_KX,
             &rasn::der::encode(session)?,
         )
-        .map_err(|_| KdcError::generic("PKINIT_KX"))?;
+        .map_err(|e| KdcError::generic_from("PKINIT_KX", e))?;
     let enc = EncryptedData {
         etype: reply_key.keytype,
         kvno: None,
