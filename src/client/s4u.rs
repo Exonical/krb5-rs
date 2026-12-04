@@ -146,6 +146,8 @@ impl<T: KdcTransport> KerberosClient<T> {
             }
         }
         cred.authdata = req.authdata.clone();
+        // Unlike the other paths, a store failure is an error
+        // (s4u_creds.c:723-727).
         if !options.contains(GcOptions::NO_STORE) {
             Self::store_cred(ccache, &cred, None, false)?;
         }
@@ -286,7 +288,12 @@ impl<T: KdcTransport> KerberosClient<T> {
                     cred.srealm = req.srealm.clone();
                     cred.authdata = req.authdata.clone();
                     if !options.contains(GcOptions::NO_STORE) {
-                        let _ = Self::store_cred(ccache, &cred, req.second_ticket.as_ref(), false);
+                        Self::store_cred_best_effort(
+                            ccache,
+                            &cred,
+                            req.second_ticket.as_ref(),
+                            false,
+                        );
                     }
                     return Ok(cred);
                 }

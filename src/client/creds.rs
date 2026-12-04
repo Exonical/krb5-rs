@@ -184,6 +184,19 @@ impl<T: KdcTransport> KerberosClient<T> {
         Ok(ccache.store(&cc)?)
     }
 
+    /// [`Self::store_cred`] ignoring failure, as MIT's
+    /// `(void)krb5_cc_store_cred` (get_creds.c:470, get_creds.c:954,
+    /// s4u_creds.c:1188): caching is best-effort and the credential is
+    /// still returned.
+    pub(super) fn store_cred_best_effort<C: Ccache>(
+        ccache: &mut C,
+        cred: &Credential,
+        second_ticket: Option<&Ticket>,
+        is_skey: bool,
+    ) {
+        let _ = Self::store_cred(ccache, cred, second_ticket, is_skey);
+    }
+
     /// `get_cached_tgt` (get_creds.c:759-795): an unexpired TGT for
     /// `realm`, whatever realm issued it. Only KRB5_CC_NOT_KTYPE is an
     /// error.
@@ -272,7 +285,7 @@ impl<T: KdcTransport> KerberosClient<T> {
                     cred.srealm = req.srealm.clone();
                     cred.authdata = req.authdata.clone();
                     if !options.contains(GcOptions::NO_STORE) {
-                        let _ = Self::store_cred(
+                        Self::store_cred_best_effort(
                             ccache,
                             &cred,
                             req.second_ticket.as_ref(),
@@ -372,7 +385,7 @@ impl<T: KdcTransport> KerberosClient<T> {
                         .run_tgs(TgsExchange::new(local_tgt, tgt_name(srealm), tgs.clone()))
                         .await?;
                     if tgt.server.name_string == tgt_name(srealm).name_string {
-                        let _ = Self::store_cred(ccache, &tgt, None, false);
+                        Self::store_cred_best_effort(ccache, &tgt, None, false);
                     }
                     tgt
                 }
