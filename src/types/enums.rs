@@ -1,5 +1,8 @@
 //! Kerberos enumeration types (named integer constants).
 
+/// Kerberos protocol version number (RFC 4120 §5.1, `KRB5_PVNO`).
+pub const PVNO: i32 = 5;
+
 /// Principal name types (RFC 4120 §6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
@@ -96,10 +99,13 @@ pub enum PaDataType {
     EtypeInfo = 11,
     EtypeInfo2 = 19,
     PaPacRequest = 128,
+    ForUser = 129,
+    S4uX509User = 130,
     FxCookie = 133,
     FxFast = 136,
     FxError = 137,
     EncryptedChallenge = 138,
+    PkinitKx = 147,
     ReqEncPaRep = 149,
     AsFreshness = 150,
     Spake = 151,
@@ -119,10 +125,13 @@ impl TryFrom<i32> for PaDataType {
             11 => Ok(Self::EtypeInfo),
             19 => Ok(Self::EtypeInfo2),
             128 => Ok(Self::PaPacRequest),
+            129 => Ok(Self::ForUser),
+            130 => Ok(Self::S4uX509User),
             133 => Ok(Self::FxCookie),
             136 => Ok(Self::FxFast),
             137 => Ok(Self::FxError),
             138 => Ok(Self::EncryptedChallenge),
+            147 => Ok(Self::PkinitKx),
             149 => Ok(Self::ReqEncPaRep),
             150 => Ok(Self::AsFreshness),
             151 => Ok(Self::Spake),

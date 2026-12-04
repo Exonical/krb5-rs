@@ -17,8 +17,7 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use chrono::{Timelike, Utc};
-use rasn::types::{GeneralString, OctetString};
+use rasn::types::OctetString;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::crypto::enctype_from_name;
@@ -345,25 +344,7 @@ pub struct ErrorParties<'a> {
 /// Encode a KRB-ERROR the way kprop/kpropd `send_error` do; the text
 /// carries MIT's trailing NUL.
 pub fn krb_error(parties: ErrorParties<'_>, code: i32, text: &str) -> Vec<u8> {
-    let now = Utc::now();
-    let msg = KrbErrorMsg {
-        pvno: 5,
-        msg_type: 30,
-        ctime: None,
-        cusec: None,
-        stime: now.with_nanosecond(0).unwrap_or(now).fixed_offset(),
-        susec: i32::try_from(now.timestamp_subsec_micros()).unwrap_or(0),
-        error_code: code,
-        crealm: parties
-            .client
-            .and_then(|(_, r)| GeneralString::from_bytes(r.as_bytes()).ok()),
-        cname: parties.client.map(|(c, _)| c.clone()),
-        realm: GeneralString::from_bytes(parties.realm.as_bytes()).unwrap_or_default(),
-        sname: parties.server.clone(),
-        e_text: GeneralString::from_bytes(&nul_terminated(text)).ok(),
-        e_data: None,
-    };
-    rasn::der::encode(&msg).unwrap_or_default()
+    crate::protocol::sendauth::krb_error(parties.server, parties.realm, parties.client, code, text)
 }
 
 /// Protocol error code for a failed Kerberos call (`retval -

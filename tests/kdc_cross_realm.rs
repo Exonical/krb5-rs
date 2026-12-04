@@ -16,6 +16,10 @@ use krb5_rs::protocol::{
 use krb5_rs::types::{EncTicketPart, EncryptionKey, PrincipalName, TgsRep, TicketFlags};
 use krb5_rs::Krb5Error;
 
+#[path = "common/mod.rs"]
+mod common;
+use common::krb_error::kdc_code;
+
 const PASSWORD: &str = "user-password";
 const TRUST_PW: &str = "crosstrust";
 
@@ -220,13 +224,6 @@ impl World {
             }
         }
         panic!("TGS exchange did not finish");
-    }
-}
-
-fn kdc_code(e: &Krb5Error) -> i32 {
-    match e {
-        Krb5Error::KdcError(m) => m.error_code,
-        other => panic!("expected KDC error, got {other:?}"),
     }
 }
 

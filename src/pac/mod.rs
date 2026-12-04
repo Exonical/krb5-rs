@@ -6,7 +6,9 @@
 //! info and the signature buffers are interpreted; other buffers are opaque.
 
 use crate::crypto::{find_cksumtype, find_etype};
-use crate::types::{AuthorizationDataElement, EncTicketPart, EncryptionKey, PrincipalName};
+use crate::types::{
+    AuthorizationDataElement, EncTicketPart, EncryptionKey, NameType, PrincipalName,
+};
 
 /// KERB_VALIDATION_INFO (logon information).
 pub const PAC_LOGON_INFO: u32 = 1;
@@ -49,8 +51,6 @@ const MAX_BUFFERS: usize = 4096;
 const NT_TIME_EPOCH: u64 = 11_644_473_600;
 /// `KRB5_KEYUSAGE_APP_DATA_CKSUM`.
 const KEYUSAGE_APP_DATA_CKSUM: i32 = 17;
-/// `KRB5_NT_ENTERPRISE_PRINCIPAL`.
-const NT_ENTERPRISE: i32 = 10;
 
 /// PAC processing failure. Variants mirror the MIT error each condition
 /// returns.
@@ -458,7 +458,7 @@ impl Pac {
         if self.locate(PAC_CLIENT_INFO).is_ok() {
             return self.validate_client(authtime, principal, with_realm);
         }
-        let display = with_realm && principal.0.name_type == NT_ENTERPRISE;
+        let display = with_realm && principal.0.name_type == NameType::Enterprise as i32;
         let name = unparse_name(principal.0, principal.1, display, with_realm);
         let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let mut body = Vec::with_capacity(PAC_CLIENT_INFO_LENGTH + utf16.len());

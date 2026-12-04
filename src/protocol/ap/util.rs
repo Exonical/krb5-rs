@@ -36,6 +36,18 @@ pub(super) fn address_search(addr: &HostAddress, list: Option<&[HostAddress]>) -
     }
 }
 
+/// DER APPLICATION tag bytes of KRB-SAFE, KRB-PRIV and KRB-CRED
+/// (RFC 4120 §5.6.1, §5.7.1, §5.8.1).
+pub(super) const KRB_SAFE_TAG: u8 = 0x74;
+pub(super) const KRB_PRIV_TAG: u8 = 0x75;
+pub(super) const KRB_CRED_TAG: u8 = 0x76;
+
+/// Replay-cache tag for an encrypted message: the trailing checksum-length
+/// bytes of its ciphertext (rc_base.c:147 `k5_rc_tag_from_ciphertext`).
+pub(super) fn replay_tag(profile: &dyn EtypeProfile, cipher: &[u8]) -> Vec<u8> {
+    cipher[cipher.len() - profile.checksum_size()..].to_vec()
+}
+
 /// privsafe.c:206-223 `chk_heimdal_seqnum`.
 pub(super) fn chk_heimdal_seqnum(exp_seq: u32, in_seq: u32) -> bool {
     ((exp_seq & 0xFF800000) == 0x00800000
@@ -150,6 +162,22 @@ pub(super) fn make_ap_authdata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_tag_is_trailing_checksum_length_of_ciphertext() {
+        for etype in [17, 18, 19, 20] {
+            let profile = find_etype(etype).expect("etype");
+            let key = generate_random(profile.key_length());
+            let cksum_len = profile.checksum(&key, 0, &[]).expect("checksum").len();
+            let cipher = profile
+                .encrypt(&key, key_usage::KRB_PRIV_ENCPART, b"user data")
+                .expect("encrypt");
+            assert_eq!(
+                replay_tag(profile, &cipher),
+                cipher[cipher.len() - cksum_len..]
+            );
+        }
+    }
 
     #[test]
     fn make_ap_authdata_cbt_wire_form() {
