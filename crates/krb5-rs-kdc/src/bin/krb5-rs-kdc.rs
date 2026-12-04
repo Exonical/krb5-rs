@@ -165,60 +165,47 @@ enum DaemonStore {
     Test(Arc<TestStore>, Arc<metrics::Metrics>),
 }
 
+impl DaemonStore {
+    fn metrics(&self) -> &metrics::Metrics {
+        match self {
+            DaemonStore::Memory(_, metrics) => metrics,
+            DaemonStore::File(_, metrics) => metrics,
+            #[cfg(feature = "klmdb")]
+            DaemonStore::Lmdb(_, metrics) => metrics,
+            #[cfg(feature = "kdb2")]
+            DaemonStore::Db2(_, metrics) => metrics,
+            #[cfg(feature = "turso")]
+            DaemonStore::Turso(_, metrics) => metrics,
+            #[cfg(feature = "kldap")]
+            DaemonStore::Ldap(_, metrics) => metrics,
+            DaemonStore::Test(_, metrics) => metrics,
+        }
+    }
+}
+
 impl PrincipalStore for DaemonStore {
     async fn lookup(
         &self,
         name: &PrincipalName,
         realm: &str,
     ) -> Result<Option<PrincipalEntry>, StoreError> {
-        match self {
-            DaemonStore::Memory(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
-            DaemonStore::File(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
+        let start = std::time::Instant::now();
+        let result = match self {
+            DaemonStore::Memory(s, _) => s.lookup(name, realm).await,
+            DaemonStore::File(s, _) => s.lookup(name, realm).await,
             #[cfg(feature = "klmdb")]
-            DaemonStore::Lmdb(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
+            DaemonStore::Lmdb(s, _) => s.lookup(name, realm).await,
             #[cfg(feature = "kdb2")]
-            DaemonStore::Db2(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
+            DaemonStore::Db2(s, _) => s.lookup(name, realm).await,
             #[cfg(feature = "turso")]
-            DaemonStore::Turso(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
+            DaemonStore::Turso(s, _) => s.lookup(name, realm).await,
             #[cfg(feature = "kldap")]
-            DaemonStore::Ldap(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
-            DaemonStore::Test(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
-        }
+            DaemonStore::Ldap(s, _) => s.lookup(name, realm).await,
+            DaemonStore::Test(s, _) => s.lookup(name, realm).await,
+        };
+        self.metrics()
+            .observe_principal_lookup(start.elapsed(), result.is_ok());
+        result
     }
 
     async fn lookup_s4u_x509(
