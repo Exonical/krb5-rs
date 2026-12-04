@@ -281,16 +281,22 @@ pub fn find_authdata(
     Ok(out)
 }
 
+/// The verified contents of an AD-KDC-ISSUED element: the issuer, if
+/// named, and the wrapped elements.
+pub type KdcIssued = (Option<Principal>, Vec<AuthorizationDataElement>);
+
+const GENERIC: i32 =
+    crate::plugin::rpc::ERROR_TABLE_BASE_KRB5 + crate::plugin::rpc::KRB_ERR_GENERIC;
+
 fn kdc_issued_checksum(
     key: &EncryptionKey,
     elements: &[AuthorizationDataElement],
 ) -> Result<Checksum, i32> {
-    let generic = crate::plugin::rpc::ERROR_TABLE_BASE_KRB5 + crate::plugin::rpc::KRB_ERR_GENERIC;
-    let profile = find_etype(key.keytype).map_err(|_| generic)?;
-    let data = rasn::der::encode(&elements.to_vec()).map_err(|_| generic)?;
+    let profile = find_etype(key.keytype).map_err(|_| GENERIC)?;
+    let data = rasn::der::encode(&elements.to_vec()).map_err(|_| GENERIC)?;
     let mac = profile
         .checksum(key.key_bytes(), KEYUSAGE_AD_KDCISSUED_CKSUM, &data)
-        .map_err(|_| generic)?;
+        .map_err(|_| GENERIC)?;
     Ok(Checksum {
         cksumtype: profile.checksum_type(),
         checksum: mac.into(),
@@ -304,19 +310,18 @@ pub fn make_authdata_kdc_issued(
     issuer: Option<(&PrincipalName, &str)>,
     elements: &[AuthorizationDataElement],
 ) -> Result<AuthorizationDataElement, i32> {
-    let generic = crate::plugin::rpc::ERROR_TABLE_BASE_KRB5 + crate::plugin::rpc::KRB_ERR_GENERIC;
     let ad = AdKdcIssued {
         ad_checksum: kdc_issued_checksum(key, elements)?,
         i_realm: issuer
             .map(|(_, r)| rasn::types::GeneralString::try_from(r.as_bytes().to_vec()))
             .transpose()
-            .map_err(|_| generic)?,
+            .map_err(|_| GENERIC)?,
         i_sname: issuer.map(|(n, _)| n.clone()),
         elements: elements.to_vec(),
     };
     Ok(AuthorizationDataElement {
         ad_type: AD_KDC_ISSUED,
-        ad_data: rasn::der::encode(&ad).map_err(|_| generic)?.into(),
+        ad_data: rasn::der::encode(&ad).map_err(|_| GENERIC)?.into(),
     })
 }
 
@@ -324,11 +329,10 @@ pub fn make_authdata_kdc_issued(
 /// AD-KDC-ISSUED element. `Ok(None)` is a checksum that `key` does not
 /// verify (the errors `k5_get_kdc_issued_authdata` ignores); `Err` is an
 /// element that is not AD-KDC-ISSUED or does not decode.
-#[allow(clippy::type_complexity)]
 pub fn verify_authdata_kdc_issued(
     key: &EncryptionKey,
     el: &AuthorizationDataElement,
-) -> Result<Option<(Option<Principal>, Vec<AuthorizationDataElement>)>, i32> {
+) -> Result<Option<KdcIssued>, i32> {
     if el.ad_type != AD_KDC_ISSUED {
         return Err(EINVAL);
     }
@@ -354,10 +358,7 @@ pub fn verify_authdata_kdc_issued(
 
 /// `k5_get_kdc_issued_authdata`: the first AD-KDC-ISSUED element of the
 /// ticket, verified with the ticket session key.
-#[allow(clippy::type_complexity)]
-pub fn get_kdc_issued_authdata(
-    ticket: &EncTicketPart,
-) -> Result<Option<(Option<Principal>, Vec<AuthorizationDataElement>)>, i32> {
+pub fn get_kdc_issued_authdata(ticket: &EncTicketPart) -> Result<Option<KdcIssued>, i32> {
     let ad = find_authdata(ticket.authorization_data.as_deref(), None, AD_KDC_ISSUED)?;
     match ad.first() {
         Some(el) => verify_authdata_kdc_issued(&ticket.key, el),
@@ -391,14 +392,13 @@ impl AuthdataContext {
 
     /// `krb5int_authdata_verify` for the installed modules, given the
     /// ticket's verified AD-KDC-ISSUED and CAMMAC contents.
-    #[allow(clippy::type_complexity)]
     pub fn verify(
         &mut self,
         usage: u32,
         ticket: &EncTicketPart,
         key: &EncryptionKey,
         authenticator_authdata: Option<&[AuthorizationDataElement]>,
-        kdc_issued: Option<&(Option<Principal>, Vec<AuthorizationDataElement>)>,
+        kdc_issued: Option<&KdcIssued>,
         cammac: Option<&[AuthorizationDataElement]>,
     ) -> Result<(), i32> {
         let ticket_ad = ticket.authorization_data.as_deref();
