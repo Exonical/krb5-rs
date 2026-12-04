@@ -958,7 +958,10 @@ fn setkey_data(keys: kadm5::SetKeys) -> Result<Vec<kadm5::KeyData>, u32> {
         salt: Vec::new(),
     };
     match keys {
-        kadm5::SetKeys::V1(blocks) => Ok(blocks.into_iter().map(|b| block(b, 0)).collect()),
+        kadm5::SetKeys::V1(blocks) => Ok(blocks
+            .into_iter()
+            .map(|b| block(b, SALTTYPE_NORMAL))
+            .collect()),
         kadm5::SetKeys::V3(ks, blocks) => {
             if ks.len() != blocks.len() || ks.iter().zip(&blocks).any(|(t, b)| t.0 != b.enctype) {
                 return Err(code::SETKEY3_ETYPE_MISMATCH);
@@ -991,20 +994,30 @@ fn tl_bytes(e: &MitEntry, kind: u16) -> Option<&[u8]> {
         .map(|t| t.data.as_slice())
 }
 
+/// MIT `KRB5_KDB_SALTTYPE_*` key-data salt types (`kdb.h`).
+const SALTTYPE_NORMAL: i16 = 0;
+const SALTTYPE_NOREALM: i16 = 2;
+const SALTTYPE_ONLYREALM: i16 = 3;
+const SALTTYPE_SPECIAL: i16 = 4;
+
 /// `krb5_dbe_specialize_salt` (`lib/kdb/kdb5.c:2391-2421`): store every
 /// salt explicitly so it survives the rename.
 fn specialize_salt(e: &mut MitEntry) {
     use krb5_rs::crypto::SaltType;
     for k in &mut e.key_data {
-        let (stype, contents) = k.fields.get(1).cloned().unwrap_or((0, Vec::new()));
+        let (stype, contents) = k
+            .fields
+            .get(1)
+            .cloned()
+            .unwrap_or((SALTTYPE_NORMAL, Vec::new()));
         let salt = match (k.ver, stype) {
-            (1, _) | (_, 0) => salt_bytes(&e.principal, &e.realm, SaltType::Normal),
-            (_, 2) => salt_bytes(&e.principal, &e.realm, SaltType::NoRealm),
-            (_, 3) => e.realm.as_bytes().to_vec(),
+            (1, _) | (_, SALTTYPE_NORMAL) => salt_bytes(&e.principal, &e.realm, SaltType::Normal),
+            (_, SALTTYPE_NOREALM) => salt_bytes(&e.principal, &e.realm, SaltType::NoRealm),
+            (_, SALTTYPE_ONLYREALM) => e.realm.as_bytes().to_vec(),
             _ => contents,
         };
         k.fields.truncate(1);
-        k.fields.push((4, salt));
+        k.fields.push((SALTTYPE_SPECIAL, salt));
         k.ver = 2;
     }
 }
@@ -1116,10 +1129,10 @@ fn check_policy(rec: &kadm5::PolicyEnt, mask: i32, max_life: Option<i32>) -> Res
 /// generates keys for.
 fn ks_salt(t: i32) -> Option<krb5_rs::crypto::SaltType> {
     use krb5_rs::crypto::SaltType as S;
-    match t {
-        0 => Some(S::Normal),
-        2 => Some(S::NoRealm),
-        3 => Some(S::OnlyRealm),
+    match i16::try_from(t).ok()? {
+        SALTTYPE_NORMAL => Some(S::Normal),
+        SALTTYPE_NOREALM => Some(S::NoRealm),
+        SALTTYPE_ONLYREALM => Some(S::OnlyRealm),
         _ => None,
     }
 }
@@ -1544,7 +1557,11 @@ impl Kadm5 {
                                 enctype: k.key.keytype,
                                 contents: k.key.key_bytes().to_vec(),
                             },
-                            salt_type: if k.salt.is_some() { 4 } else { 0 },
+                            salt_type: if k.salt.is_some() {
+                                SALTTYPE_SPECIAL
+                            } else {
+                                SALTTYPE_NORMAL
+                            },
                             salt: k.salt.unwrap_or_default(),
                         })
                         .collect(),
