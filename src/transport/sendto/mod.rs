@@ -26,7 +26,7 @@ pub struct HttpsTarget {
 use std::time::Duration;
 
 use crate::locate::{ServerEntry, Transport};
-use crate::types::KrbErrorMsg;
+use crate::types::{error_codes, krb_error_code};
 
 /// MIT `MAX_PASS` (sendto_kdc.c): total number of passes.
 const MIT_MAX_PASS: u32 = 3;
@@ -202,13 +202,9 @@ pub(crate) async fn sendto_kdc_track(
     let accept = |data: &[u8]| {
         // check_for_svc_unavailable (sendto_kdc.c:396-417): only a decoded
         // KRB-ERROR carrying error 29 is unacceptable.
-        if let Ok(err) = rasn::der::decode::<KrbErrorMsg>(data) {
-            if err.msg_type == 30
-                && err.error_code == crate::types::error_codes::KDC_ERR_SVC_UNAVAILABLE
-            {
-                saw_svc_unavail.store(true, std::sync::atomic::Ordering::SeqCst);
-                return false;
-            }
+        if krb_error_code(data) == Some(error_codes::KDC_ERR_SVC_UNAVAILABLE) {
+            saw_svc_unavail.store(true, std::sync::atomic::Ordering::SeqCst);
+            return false;
         }
         true
     };

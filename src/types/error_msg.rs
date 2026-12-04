@@ -76,6 +76,13 @@ impl KrbErrorMsg {
     }
 }
 
+/// The error code of `reply` when it is a DER-encoded KRB-ERROR whose
+/// `msg-type` is [`MessageType::KrbError`]; `None` for any other message.
+pub fn krb_error_code(reply: &[u8]) -> Option<i32> {
+    let err = rasn::der::decode::<KrbErrorMsg>(reply).ok()?;
+    (err.msg_type == MessageType::KrbError as i32).then_some(err.error_code)
+}
+
 /// Standard KDC error codes (RFC 4120 §7.5.9).
 pub mod error_codes {
     pub const KDC_ERR_NONE: i32 = 0;
@@ -195,5 +202,40 @@ mod tests {
         assert_eq!(stime.timestamp(), 1_700_000_000);
         assert_eq!(stime.timestamp_subsec_nanos(), 0);
         assert_eq!(susec, 123_456);
+    }
+
+    fn encode_error(msg_type: i32, error_code: i32) -> Vec<u8> {
+        let (stime, susec) = KrbErrorMsg::server_time(Utc::now());
+        let err = KrbErrorMsg {
+            msg_type,
+            ..KrbErrorMsg::new(
+                error_code,
+                GeneralString::from_bytes(b"TEST.REALM").expect("realm"),
+                PrincipalName::new_srv_inst("krbtgt", "TEST.REALM"),
+                stime,
+                susec,
+            )
+        };
+        rasn::der::encode(&err).expect("encode KRB-ERROR")
+    }
+
+    #[test]
+    fn krb_error_code_returns_code_of_krb_error() {
+        let reply = encode_error(30, error_codes::KRB_ERR_RESPONSE_TOO_BIG);
+        assert_eq!(
+            krb_error_code(&reply),
+            Some(error_codes::KRB_ERR_RESPONSE_TOO_BIG)
+        );
+    }
+
+    #[test]
+    fn krb_error_code_rejects_wrong_msg_type() {
+        assert_eq!(krb_error_code(&encode_error(11, 52)), None);
+    }
+
+    #[test]
+    fn krb_error_code_rejects_non_error_bytes() {
+        assert_eq!(krb_error_code(&[]), None);
+        assert_eq!(krb_error_code(&[0x6b, 0x00]), None);
     }
 }
