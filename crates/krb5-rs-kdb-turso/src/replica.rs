@@ -114,10 +114,15 @@ fn io_err(what: &str, e: std::io::Error) -> StoreError {
     StoreError::unavailable(format!("{what}: {e}"))
 }
 
-fn sync_file(path: &Path) {
-    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
-        let _ = f.sync_all();
-    }
+/// Fsync `path`; a file that does not exist (an absent sidecar) is fine.
+fn sync_file(path: &Path) -> Result<(), StoreError> {
+    let f = match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_err(&format!("opening {}", path.display()), e)),
+    };
+    f.sync_all()
+        .map_err(|e| io_err(&format!("syncing {}", path.display()), e))
 }
 
 impl TursoReplica {
@@ -663,11 +668,13 @@ impl RebuildWriter for TursoRebuild {
         // make both durable before the pointer names the new database.
         {
             let conn = inner.conn().await;
-            let _ = query(&conn, "PRAGMA wal_checkpoint(TRUNCATE)", Vec::new()).await;
+            query(&conn, "PRAGMA wal_checkpoint(TRUNCATE)", Vec::new())
+                .await
+                .map_err(map_err)?;
         }
         let dir = &replica.0.dir;
         for f in sidecars(&file_name) {
-            sync_file(&dir.join(f));
+            sync_file(&dir.join(f))?;
         }
         TursoReplica::write_pointer(dir, &file_name)?;
         let old = {
@@ -704,5 +711,25 @@ impl RebuildWriter for TursoRebuild {
         drop(inner);
         remove_db_files(&replica.0.dir, &file_name);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_file_allows_missing_file_and_reports_other_errors() {
+        let dir = std::env::temp_dir().join(format!("krb5-rs-sync-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("db");
+        std::fs::write(&file, b"x").unwrap();
+
+        assert!(sync_file(&dir.join("absent")).is_ok());
+        assert!(sync_file(&file).is_ok());
+        // A directory cannot be opened for writing, so the error must surface.
+        assert!(sync_file(&dir).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
