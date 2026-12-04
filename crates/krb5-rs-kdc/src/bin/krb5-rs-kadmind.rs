@@ -23,7 +23,10 @@ use krb5_rs::kdc::kdb::kprop::ReplayCache;
 use krb5_rs::kdc::kdb::master::encrypt_key;
 use krb5_rs::kdc::kdb::mit::mkey::entry_mkvno;
 use krb5_rs::kdc::kdb::mit::ulog::{Last, Ulog, UpdateStatus, XdrReader, XdrWriter};
-use krb5_rs::kdc::kdb::mit::{parse_name_with_default, MitEntry, TL_ALIAS_TARGET};
+use krb5_rs::kdc::kdb::mit::{
+    key_salt_from_data, parse_name_with_default, MitEntry, SALTTYPE_NOREALM, SALTTYPE_NORMAL,
+    SALTTYPE_ONLYREALM, SALTTYPE_SPECIAL, TL_ALIAS_TARGET,
+};
 use krb5_rs::kdc::kdb::mit::{
     set_key_change, set_mod_princ, set_string_attr, KeyData as MitKeyData, TlData,
 };
@@ -991,32 +994,23 @@ fn tl_bytes(e: &MitEntry, kind: u16) -> Option<&[u8]> {
         .map(|t| t.data.as_slice())
 }
 
-/// MIT `KRB5_KDB_SALTTYPE_*` key-data salt types (`kdb.h`).
-const SALTTYPE_NORMAL: i16 = 0;
-const SALTTYPE_NOREALM: i16 = 2;
-const SALTTYPE_ONLYREALM: i16 = 3;
-const SALTTYPE_SPECIAL: i16 = 4;
-
 /// `krb5_dbe_specialize_salt` (`lib/kdb/kdb5.c:2391-2421`): store every
-/// salt explicitly so it survives the rename.
-fn specialize_salt(e: &mut MitEntry) {
+/// salt explicitly so it survives the rename. A key-data without a salt
+/// field has MIT's zeroed `key_data_type[1]`, the normal salt.
+fn specialize_salt(e: &mut MitEntry) -> Result<(), StoreError> {
     use krb5_rs::crypto::SaltType;
     for k in &mut e.key_data {
-        let (stype, contents) = k
-            .fields
-            .get(1)
-            .cloned()
-            .unwrap_or((SALTTYPE_NORMAL, Vec::new()));
-        let salt = match (k.ver, stype) {
-            (1, _) | (_, SALTTYPE_NORMAL) => salt_bytes(&e.principal, &e.realm, SaltType::Normal),
-            (_, SALTTYPE_NOREALM) => salt_bytes(&e.principal, &e.realm, SaltType::NoRealm),
-            (_, SALTTYPE_ONLYREALM) => e.realm.as_bytes().to_vec(),
-            _ => contents,
+        let salt = if k.fields.len() < 2 {
+            None
+        } else {
+            key_salt_from_data(k, &e.principal, &e.realm)?
         };
+        let salt = salt.unwrap_or_else(|| salt_bytes(&e.principal, &e.realm, SaltType::Normal));
         k.fields.truncate(1);
         k.fields.push((SALTTYPE_SPECIAL, salt));
         k.ver = 2;
     }
+    Ok(())
 }
 
 /// `KRB5_KDB_LOCKDOWN_KEYS` (`kdb.h`).
@@ -1610,7 +1604,7 @@ impl Kadm5 {
                         if tl_bytes(&e, TL_ALIAS_TARGET).is_some() {
                             return Err(StoreError::rejected(ALIAS_UNSUPPORTED));
                         }
-                        specialize_salt(&mut e);
+                        specialize_salt(&mut e)?;
                         e.principal = dname.clone();
                         e.realm = drealm.clone();
                         set_mod_princ(&mut e, unix_now(), &modifier)?;
@@ -3156,6 +3150,58 @@ mod tests {
 
     fn princ(s: &str) -> (PrincipalName, String) {
         parse_name_with_default(s, "R").expect("name")
+    }
+
+    #[test]
+    fn specialize_salt_stores_every_salt_as_special() {
+        use krb5_rs::crypto::SaltType;
+        let (name, realm) = princ("alice@R");
+        let key = |ver: u16, salt: Option<(i16, &[u8])>| {
+            let mut fields = vec![(18, vec![0x5a])];
+            fields.extend(salt.map(|(t, c)| (t, c.to_vec())));
+            MitKeyData {
+                ver,
+                kvno: 1,
+                fields,
+            }
+        };
+        let mut e = MitEntry {
+            principal: name.clone(),
+            realm: realm.clone(),
+            attributes: 0,
+            max_life: 0,
+            max_renewable_life: 0,
+            expiration: 0,
+            pw_expiration: 0,
+            last_success: 0,
+            last_failed: 0,
+            fail_auth_count: 0,
+            tl_data: Vec::new(),
+            key_data: vec![
+                key(1, None),
+                key(2, None),
+                key(2, Some((SALTTYPE_NORMAL, b"x"))),
+                key(2, Some((SALTTYPE_NOREALM, b"x"))),
+                key(2, Some((SALTTYPE_ONLYREALM, b"x"))),
+                key(2, Some((SALTTYPE_SPECIAL, b"x"))),
+                key(2, Some((5, b"afs"))),
+            ],
+        };
+        specialize_salt(&mut e).expect("specialize");
+        let normal = salt_bytes(&name, &realm, SaltType::Normal);
+        let expected = [
+            normal.clone(),
+            normal.clone(),
+            normal,
+            salt_bytes(&name, &realm, SaltType::NoRealm),
+            b"R".to_vec(),
+            b"x".to_vec(),
+            b"afs".to_vec(),
+        ];
+        for (k, salt) in e.key_data.iter().zip(expected) {
+            assert_eq!(k.ver, 2);
+            assert_eq!(k.fields, vec![(18, vec![0x5a]), (SALTTYPE_SPECIAL, salt)]);
+        }
     }
 
     fn permits(acl: &str, client: &str) -> bool {
