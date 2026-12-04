@@ -343,7 +343,7 @@ pub struct ErrorParties<'a> {
 
 /// Encode a KRB-ERROR the way kprop/kpropd `send_error` do; the text
 /// carries MIT's trailing NUL.
-pub fn krb_error(parties: ErrorParties<'_>, code: i32, text: &str) -> Vec<u8> {
+pub fn krb_error(parties: ErrorParties<'_>, code: i32, text: &str) -> Result<Vec<u8>, Krb5Error> {
     crate::protocol::sendauth::krb_error(parties.server, parties.realm, parties.client, code, text)
 }
 
@@ -362,7 +362,9 @@ async fn send_error<S: AsyncWrite + Unpin>(
     code: i32,
     text: &str,
 ) {
-    let _ = write_message(stream, &krb_error(parties, code, text)).await;
+    if let Ok(msg) = krb_error(parties, code, text) {
+        let _ = write_message(stream, &msg).await;
+    }
 }
 
 async fn fail<S: AsyncWrite + Unpin>(
