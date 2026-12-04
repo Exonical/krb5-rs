@@ -22,7 +22,7 @@ use chrono::{Timelike, Utc};
 use rasn::types::{GeneralString, OctetString};
 
 use crate::crypto::util::generate_random;
-use crate::crypto::{find_cksumtype, find_etype, key_usage};
+use crate::crypto::{find_cksumtype, find_etype, key_usage, EtypeProfile};
 use crate::error::Krb5Error;
 use crate::types::*;
 
@@ -614,6 +614,18 @@ impl AuthContext {
             }
         }
         false
+    }
+
+    /// Advance the local sequence number after sending a KRB-SAFE, KRB-PRIV
+    /// or KRB-CRED message (mk_safe.c:163-164, mk_priv.c:139-140,
+    /// mk_cred.c:201-202).
+    fn bump_local_seq(&mut self) {
+        if self
+            .flags
+            .intersects(AuthContextFlags::DO_SEQUENCE | AuthContextFlags::RET_SEQUENCE)
+        {
+            self.local_seq = self.local_seq.wrapping_add(1);
+        }
     }
 
     /// privsafe.c:37-68 `k5_privsafe_gen_rdata`.
