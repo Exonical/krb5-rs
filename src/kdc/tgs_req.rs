@@ -16,22 +16,24 @@ use super::policy::{
 };
 use super::preauth::{enc_pa_rep_padata, find_padata};
 use super::reqbody::raw_req_body;
-use super::s4u::{impersonator_string, pac_options_reply};
+use super::s4u::{impersonator_string, pac_options_reply, EvidenceTicket, S4u2Self};
 use super::{
     is_tgs_principal, names_equal, random_key, GateSubject, Kdc, PrincipalEntry, PrincipalRole,
     PrincipalStore,
 };
 use crate::crypto::{find_cksumtype, find_etype, key_usage};
 use crate::locate::host_realm;
+use crate::pac::Pac;
 use crate::protocol::ap::{encrypt_ticket_part, ApError, AuthContext, AuthContextFlags, KeySource};
 use crate::protocol::transit::{
     add_to_transited, check_transited_list, walk_realm_tree, REALM_BRANCH_CHAR,
 };
 use crate::types::error_codes::*;
 use crate::types::{
-    ApOptions, ApReq, AuthorizationDataElement, Checksum, EncKdcRepPart, EncTgsRepPart,
-    EncryptedData, EncryptionKey, KdcOptions, KdcRep, KdcReq, KerberosFlags, KerberosTime,
-    LastReqEntry, PaDataType, PrincipalName, TgsRep, TicketFlags, TransitedEncoding,
+    ApOptions, ApReq, Authenticator, AuthorizationDataElement, Checksum, EncKdcRepPart,
+    EncTgsRepPart, EncTicketPart, EncryptedData, EncryptionKey, KdcOptions, KdcRep, KdcReq,
+    KerberosFlags, KerberosTime, LastReqEntry, PaDataType, PrincipalName, Realm, TgsRep,
+    TicketFlags, TransitedEncoding,
 };
 use crate::Krb5Error;
 
@@ -135,6 +137,63 @@ fn in_list(list: &[String], item: &str) -> bool {
     list.iter().any(|l| l == item || l == "*")
 }
 
+/// The PA-TGS-REQ header ticket and authenticator, verified.
+struct VerifiedHeader<'r> {
+    ap_bytes: &'r [u8],
+    ap: ApReq,
+    tkt_realm: String,
+    header_server: PrincipalEntry,
+    header_key: EncryptionKey,
+    header: EncTicketPart,
+    auth: Authenticator,
+}
+
+/// Request state shared by the TGS stages after FAST and the server lookup.
+struct TgsState<'a> {
+    req: &'a KdcReq,
+    raw: &'a [u8],
+    now: DateTime<Utc>,
+    kdc_time: i64,
+    opts: KdcOptions,
+    sname: &'a PrincipalName,
+    local_tgt: PrincipalEntry,
+    header_pac: Option<Pac>,
+    server: PrincipalEntry,
+    is_referral: bool,
+    client_realm: String,
+    is_crossrealm: bool,
+}
+
+/// The S4U2Self/S4U2Proxy and user-to-user outcome: the second tickets, the
+/// issued ticket's client and the subject client.
+struct S4uResolution {
+    s4u2self: Option<S4u2Self>,
+    proxy: bool,
+    stkt: Option<EvidenceTicket>,
+    u2u: bool,
+    u2u_tkt: Option<EvidenceTicket>,
+    tkt_cname: PrincipalName,
+    tkt_crealm: Realm,
+    tkt_realm_str: String,
+    subject_realm: String,
+    subject_client_name: PrincipalName,
+    subject_client_realm: String,
+    client: Option<PrincipalEntry>,
+}
+
+impl S4uResolution {
+    /// The S4U2Proxy evidence ticket, else the header ticket.
+    fn subject_tkt<'a>(&'a self, header: &'a EncTicketPart) -> &'a EncTicketPart {
+        self.stkt.as_ref().map_or(header, |e| &e.part)
+    }
+}
+
+/// The issued ticket's flags, times and auth indicators.
+struct TgsTimes {
+    flags: TicketFlags,
+    times: Times,
+    indicators: Vec<String>,
+}
 impl<S: PrincipalStore> Kdc<S> {
     /// `is_referral_req` (do_tgs_req.c:437-478).
     fn is_referral_req(&self, opts: KdcOptions, sname: &PrincipalName) -> bool {
@@ -289,14 +348,100 @@ impl<S: PrincipalStore> Kdc<S> {
         now: DateTime<Utc>,
         ctx: &mut ErrorContext,
     ) -> Result<Vec<u8>, KdcError> {
-        const STATUS: &str = "PROCESS_TGS";
-        let kdc_time = now.timestamp();
         if req.msg_type != 12 {
             return Err(KdcError::generic("VALIDATE_MESSAGE_TYPE"));
         }
+        let hdr = self.verify_header(req, raw, now, ctx).await?;
+
+        // kdc_find_fast (do_tgs_req.c:631-639): implicit or AP-REQ armor, the
+        // inner request replaces the outer one.
+        let inner = self
+            .find_fast(
+                req,
+                FastInputs {
+                    checksummed: hdr.ap_bytes,
+                    tgs_subkey: hdr.auth.subkey.as_ref(),
+                    tgs_session: Some(&hdr.header.key),
+                },
+                now,
+                &mut ctx.fast,
+            )
+            .await
+            .map_err(|e| KdcError {
+                e_text: Some("FIND_FAST".into()),
+                ..e
+            })?;
+        let req = inner.as_ref().unwrap_or(req);
+        let body = &req.req_body;
+        let fast_ctx = ctx.fast.take();
+        let (crealm, cname) = (ctx.crealm.take(), ctx.cname.take());
+        *ctx = self.request_context(req, false);
+        ctx.crealm = crealm;
+        ctx.cname = cname;
+        ctx.fast = fast_ctx;
+        if !self.audit.is_empty() {
+            ctx.audit_req = inner.clone().map(Box::new);
+        }
+        let opts: KdcOptions = *body.kdc_options;
+        let sname = body
+            .sname
+            .as_ref()
+            .ok_or_else(|| KdcError::new(KDC_ERR_S_PRINCIPAL_UNKNOWN, "NULL_SERVER"))?;
+        let realm = &self.config.realm;
+
+        let local_tgt = self.require_local_tgt().await?;
+
+        // get_verified_pac (do_tgs_req.c:636-644): HEADER_PAC.
+        let header_pac = self.verify_header_pac(
+            &hdr.header,
+            &hdr.ap.ticket.sname,
+            &hdr.header_key,
+            &local_tgt,
+        )?;
+
+        ctx.audit_stage = crate::kdc::plugins::AuditStage::SrvcPrinc;
+        let (server, is_referral) = self.search_sprinc(opts, sname, realm).await?;
+
+        // The request is cross-realm if the header ticket server is not from
+        // this realm (do_tgs_req.c:693-695).
+        let mut st = TgsState {
+            req,
+            raw,
+            now,
+            kdc_time: now.timestamp(),
+            opts,
+            sname,
+            local_tgt,
+            header_pac,
+            server,
+            is_referral,
+            client_realm: realm_string(&hdr.header.crealm),
+            is_crossrealm: hdr.tkt_realm != *realm,
+        };
+
+        let s4u = self.resolve_s4u(&mut st, &hdr, ctx).await?;
+
+        ctx.audit_stage = crate::kdc::plugins::AuditStage::ValidatePol;
+        self.check_tgs_constraints(&st, &hdr, &s4u).await?;
+
+        let mut times = self.compute_tgs_times(&st, &hdr, &s4u)?;
+        let transited = self.tgs_transited(&st, &hdr, &s4u, &mut times.flags)?;
+
+        self.build_tgs_reply(&st, &hdr, &s4u, times, transited, ctx)
+    }
+
+    /// `kdc_process_tgs_req` (kdc_util.c:143-280): decode and verify the
+    /// PA-TGS-REQ AP-REQ and the request body checksum.
+    async fn verify_header<'r>(
+        &self,
+        req: &'r KdcReq,
+        raw: &[u8],
+        now: DateTime<Utc>,
+        ctx: &mut ErrorContext,
+    ) -> Result<VerifiedHeader<'r>, KdcError> {
+        const STATUS: &str = "PROCESS_TGS";
         let permitted = self.permitted();
 
-        // kdc_process_tgs_req (kdc_util.c:143-280).
         let pa_tgs = find_padata(req.padata.as_deref(), PaDataType::TgsReq)
             .ok_or_else(|| KdcError::new(KDC_ERR_PADATA_TYPE_NOSUPP, STATUS))?;
         let ap_bytes = pa_tgs.padata_value.as_ref();
@@ -387,62 +532,41 @@ impl<S: PrincipalStore> Kdc<S> {
         let raw_body = raw_req_body(raw).map_err(|_| KdcError::generic(STATUS))?;
         comp_cksum(&header.key, raw_body, cksum)?;
 
-        // kdc_find_fast (do_tgs_req.c:631-639): implicit or AP-REQ armor, the
-        // inner request replaces the outer one.
-        let inner = self
-            .find_fast(
-                req,
-                FastInputs {
-                    checksummed: ap_bytes,
-                    tgs_subkey: auth.subkey.as_ref(),
-                    tgs_session: Some(&header.key),
-                },
-                now,
-                &mut ctx.fast,
-            )
-            .await
-            .map_err(|e| KdcError {
-                e_text: Some("FIND_FAST".into()),
-                ..e
-            })?;
-        let req = inner.as_ref().unwrap_or(req);
+        Ok(VerifiedHeader {
+            ap_bytes,
+            ap,
+            tkt_realm,
+            header_server,
+            header_key,
+            header,
+            auth,
+        })
+    }
+
+    /// S4U2Self padata names the requested client; S4U2Proxy takes the
+    /// evidence ticket (do_tgs_req.c:692-779). Also decrypts the user-to-user
+    /// second ticket and looks up the client.
+    async fn resolve_s4u(
+        &self,
+        st: &mut TgsState<'_>,
+        hdr: &VerifiedHeader<'_>,
+        ctx: &mut ErrorContext,
+    ) -> Result<S4uResolution, KdcError> {
+        const STATUS: &str = "PROCESS_TGS";
+        let VerifiedHeader {
+            ref header,
+            ref auth,
+            ..
+        } = *hdr;
+        let (req, opts, is_referral, is_crossrealm) =
+            (st.req, st.opts, st.is_referral, st.is_crossrealm);
         let body = &req.req_body;
-        let fast_ctx = ctx.fast.take();
-        let (crealm, cname) = (ctx.crealm.take(), ctx.cname.take());
-        *ctx = self.request_context(req, false);
-        ctx.crealm = crealm;
-        ctx.cname = cname;
-        ctx.fast = fast_ctx;
-        if !self.audit.is_empty() {
-            ctx.audit_req = inner.clone().map(Box::new);
-        }
-        let opts: KdcOptions = *body.kdc_options;
-        let sname = body
-            .sname
-            .as_ref()
-            .ok_or_else(|| KdcError::new(KDC_ERR_S_PRINCIPAL_UNKNOWN, "NULL_SERVER"))?;
         let realm = &self.config.realm;
 
-        let local_tgt = self.require_local_tgt().await?;
-
-        // get_verified_pac (do_tgs_req.c:636-644): HEADER_PAC.
-        let header_pac =
-            self.verify_header_pac(&header, &ap.ticket.sname, &header_key, &local_tgt)?;
-
-        ctx.audit_stage = crate::kdc::plugins::AuditStage::SrvcPrinc;
-        let (mut server, is_referral) = self.search_sprinc(opts, sname, realm).await?;
-
-        // The request is cross-realm if the header ticket server is not from
-        // this realm (do_tgs_req.c:693-695).
-        let client_realm = realm_string(&header.crealm);
-        let is_crossrealm = tkt_realm != *realm;
-
-        // S4U2Self padata names the requested client; S4U2Proxy takes the
-        // evidence ticket (do_tgs_req.c:692-756).
         let s4u2self = self
             .process_s4u2self_req(
                 req,
-                &server,
+                &st.server,
                 auth.subkey.as_ref(),
                 &header.key,
                 &mut ctx.s4u2self_user,
@@ -457,14 +581,16 @@ impl<S: PrincipalStore> Kdc<S> {
             .map(|s| (s.user.clone(), s.user_realm.to_string()));
         if s4u2self.is_some() {
             // Authorization data stays enabled for S4U2Self (:712-717).
-            server
+            st.server
                 .attributes
                 .remove(super::PrincipalAttributes::NO_AUTH_DATA_REQUIRED);
         }
+        let local_tgt = &st.local_tgt;
+        let server = &st.server;
         let proxy = opts.contains(KdcOptions::CNAME_IN_ADDL_TKT);
         let stkt = if proxy {
             match body.additional_tickets.as_ref().and_then(|t| t.first()) {
-                Some(t) => Some(self.decrypt_2ndtkt(t, &local_tgt).await?),
+                Some(t) => Some(self.decrypt_2ndtkt(t, local_tgt).await?),
                 None => None,
             }
         } else {
@@ -473,7 +599,7 @@ impl<S: PrincipalStore> Kdc<S> {
         // The user-to-user second ticket (decrypt_2ndtkt, do_tgs_req.c:719-724).
         let u2u = opts.contains(KdcOptions::ENC_TKT_IN_SKEY);
         let u2u_tkt = match body.additional_tickets.as_ref().and_then(|t| t.first()) {
-            Some(t) if u2u => Some(self.decrypt_2ndtkt(t, &local_tgt).await?),
+            Some(t) if u2u => Some(self.decrypt_2ndtkt(t, local_tgt).await?),
             _ => None,
         };
         ctx.audit_second = stkt.as_ref().or(u2u_tkt.as_ref()).map(|e| {
@@ -496,7 +622,7 @@ impl<S: PrincipalStore> Kdc<S> {
             }
             _ => None,
         };
-        let subject_tkt: &crate::types::EncTicketPart = stkt.as_ref().map_or(&header, |e| &e.part);
+        let subject_tkt: &crate::types::EncTicketPart = stkt.as_ref().map_or(header, |e| &e.part);
         let (tkt_cname, tkt_crealm) = match (&s4u2self, &stkt, &stkt_pac_client) {
             (Some(s), _, _) if !is_referral => (s.user.clone(), general_string(&s.user_realm)?),
             (None, Some(_), Some((n, r))) if !is_referral => (n.clone(), general_string(r)?),
@@ -528,8 +654,59 @@ impl<S: PrincipalStore> Kdc<S> {
                 .flatten()
         };
 
-        ctx.audit_stage = crate::kdc::plugins::AuditStage::ValidatePol;
-        // check_tgs_constraints (tgs_policy.c:668-730).
+        Ok(S4uResolution {
+            s4u2self,
+            proxy,
+            stkt,
+            u2u,
+            u2u_tkt,
+            tkt_cname,
+            tkt_crealm,
+            tkt_realm_str,
+            subject_realm,
+            subject_client_name,
+            subject_client_realm,
+            client,
+        })
+    }
+
+    /// check_tgs_constraints and check_tgs_policy (tgs_policy.c:668-771),
+    /// then the client re-checks and the consistency gate.
+    async fn check_tgs_constraints(
+        &self,
+        st: &TgsState<'_>,
+        hdr: &VerifiedHeader<'_>,
+        s4u: &S4uResolution,
+    ) -> Result<(), KdcError> {
+        let TgsState {
+            req,
+            kdc_time,
+            opts,
+            sname,
+            ref header_pac,
+            ref server,
+            is_referral,
+            ref client_realm,
+            is_crossrealm,
+            ..
+        } = *st;
+        let VerifiedHeader {
+            ref ap, ref header, ..
+        } = *hdr;
+        let S4uResolution {
+            ref s4u2self,
+            proxy,
+            ref stkt,
+            u2u,
+            ref u2u_tkt,
+            ref subject_client_name,
+            ref subject_client_realm,
+            ref client,
+            ..
+        } = *s4u;
+        let body = &req.req_body;
+        let realm = &self.config.realm;
+
         // check_anon (tgs_policy.c:762-765).
         if self.config.restrict_anonymous_to_tgt
             && crate::types::is_anonymous_name(&header.cname)
@@ -572,14 +749,14 @@ impl<S: PrincipalStore> Kdc<S> {
             self.check_tgs_s4u2self(
                 s,
                 opts,
-                &server,
-                &header,
+                server,
+                header,
                 header_pac.as_ref(),
                 is_crossrealm,
                 is_referral,
                 kdc_time,
             )?;
-        } else if is_crossrealm && client_realm == *realm {
+        } else if is_crossrealm && *client_realm == *realm {
             return Err(KdcError::new(KDC_ERR_POLICY, "INVALID LINEAGE"));
         }
 
@@ -595,7 +772,7 @@ impl<S: PrincipalStore> Kdc<S> {
                 return Err(KdcError::new(KDC_ERR_POLICY, "2ND_TKT_NOT_TGS"));
             }
             let crealm = realm_string(&e.part.crealm);
-            if !super::s4u::is_client_db_alias(&server, &e.part.cname, &crealm) {
+            if !super::s4u::is_client_db_alias(server, &e.part.cname, &crealm) {
                 return Err(KdcError::new(KDC_ERR_SERVER_NOMATCH, "2ND_TKT_MISMATCH"));
             }
         }
@@ -604,7 +781,7 @@ impl<S: PrincipalStore> Kdc<S> {
             self.check_tgs_s4u2proxy(
                 opts,
                 sname,
-                &header,
+                header,
                 header_pac.as_ref(),
                 stkt.as_ref(),
                 is_crossrealm,
@@ -617,7 +794,7 @@ impl<S: PrincipalStore> Kdc<S> {
         if let (Some(pac), false) = (&header_pac, proxy || s4u2self.is_some()) {
             let authtime = header.authtime.timestamp();
             if pac
-                .verify(authtime, Some((&header.cname, &client_realm)), None, None)
+                .verify(authtime, Some((&header.cname, client_realm)), None, None)
                 .is_err()
             {
                 return Err(KdcError::new(KDC_ERR_BADOPTION, "HEADER_PAC"));
@@ -627,7 +804,7 @@ impl<S: PrincipalStore> Kdc<S> {
         // check_tgs_policy (tgs_policy.c:732-771).
         check_tgs_svc_policy(
             opts,
-            &server,
+            server,
             header_flags,
             is_tgs_principal(&ap.ticket.sname),
             kdc_time,
@@ -635,23 +812,23 @@ impl<S: PrincipalStore> Kdc<S> {
         if let Some(e) = &stkt {
             self.check_s4u2proxy_policy(
                 req,
-                (&header.cname, &client_realm),
+                (&header.cname, client_realm),
                 &e.server,
                 (sname, &realm_string(&body.realm)),
-                &server,
+                server,
                 is_crossrealm,
                 is_referral,
             )?;
         }
 
-        let s4u_subject_client = if (s4u2self.is_some() || proxy) && subject_client_realm == *realm
+        let s4u_subject_client = if (s4u2self.is_some() || proxy) && *subject_client_realm == *realm
         {
             match &client {
                 Some(c) => Some(c.clone()),
                 None => {
                     self.lookup(
-                        &subject_client_name,
-                        &subject_client_realm,
+                        subject_client_name,
+                        subject_client_realm,
                         "LOOKING_UP_CLIENT",
                     )
                     .await?
@@ -663,11 +840,11 @@ impl<S: PrincipalStore> Kdc<S> {
 
         // Not in MIT: re-check the header ticket's local client
         // (docs/architecture/kdb.md §7.4).
-        let header_client = if client_realm == *realm {
+        let header_client = if *client_realm == *realm {
             match (&client, &s4u2self, proxy) {
                 (Some(c), None, false) => Some(c.clone()),
                 _ => {
-                    self.lookup(&header.cname, &client_realm, "LOOKING_UP_CLIENT")
+                    self.lookup(&header.cname, client_realm, "LOOKING_UP_CLIENT")
                         .await?
                 }
             }
@@ -676,7 +853,7 @@ impl<S: PrincipalStore> Kdc<S> {
         };
         // MIT ignores a missing result from this lookup (do_tgs_req.c:774-778); this
         // extension rejects a missing local client only when re-checking is on.
-        if client_realm == *realm && self.config.tgs_recheck_client && header_client.is_none() {
+        if *client_realm == *realm && self.config.tgs_recheck_client && header_client.is_none() {
             return Err(KdcError::new(
                 KDC_ERR_C_PRINCIPAL_UNKNOWN,
                 "CLIENT_NOT_FOUND",
@@ -690,16 +867,51 @@ impl<S: PrincipalStore> Kdc<S> {
         if proxy {
             self.recheck_s4u2proxy_subject(
                 s4u_subject_client.as_ref(),
-                subject_client_realm == *realm,
+                *subject_client_realm == *realm,
                 kdc_time,
             )
             .await?;
         }
-        self.gate_tgs_principals(header_client.as_ref(), s4u_subject_client.as_ref(), &server)
+        self.gate_tgs_principals(header_client.as_ref(), s4u_subject_client.as_ref(), server)
             .await?;
+        Ok(())
+    }
 
-        // get_ticket_flags / compute_ticket_times (do_tgs_req.c:809-852).
-        let mut flags = get_ticket_flags(opts, client.as_ref(), &server, Some(header_flags));
+    /// get_ticket_flags / compute_ticket_times, the auth indicators and
+    /// check_kdcpolicy_tgs (do_tgs_req.c:809-925).
+    fn compute_tgs_times(
+        &self,
+        st: &TgsState<'_>,
+        hdr: &VerifiedHeader<'_>,
+        s4u: &S4uResolution,
+    ) -> Result<TgsTimes, KdcError> {
+        let TgsState {
+            req,
+            kdc_time,
+            opts,
+            ref local_tgt,
+            ref server,
+            is_referral,
+            ref client_realm,
+            ..
+        } = *st;
+        let header = &hdr.header;
+        let S4uResolution {
+            ref s4u2self,
+            ref client,
+            ..
+        } = *s4u;
+        let subject_tkt = s4u.subject_tkt(header);
+        let body = &req.req_body;
+        let header_flags: TicketFlags = *header.flags;
+        let header_renew_till = header.renew_till.as_ref().map(ts).unwrap_or(0);
+        let header_start = header
+            .starttime
+            .as_ref()
+            .map(ts)
+            .unwrap_or(ts(&header.authtime));
+
+        let mut flags = get_ticket_flags(opts, client.as_ref(), server, Some(header_flags));
         let limits = self.limits();
         let req_till = ts(&body.till);
         let req_rtime = body.rtime.as_ref().map(ts).unwrap_or(0);
@@ -733,7 +945,7 @@ impl<S: PrincipalStore> Kdc<S> {
                     header_end,
                     req_till,
                     client.as_ref(),
-                    &server,
+                    server,
                 )
             };
             get_ticket_renewtime(
@@ -746,7 +958,7 @@ impl<S: PrincipalStore> Kdc<S> {
                     renew_till: header_renew_till,
                 }),
                 client.as_ref(),
-                &server,
+                server,
                 &mut flags,
                 &mut times,
             );
@@ -756,8 +968,8 @@ impl<S: PrincipalStore> Kdc<S> {
         }
         // Indicators from the subject ticket, not for S4U2Self, where the
         // client didn't authenticate (do_tgs_req.c:761-769, 894-902).
-        let mut indicators = if s4u2self.is_none() {
-            let inds = super::cammac::get_auth_indicators(subject_tkt, &local_tgt);
+        let indicators = if s4u2self.is_none() {
+            let inds = super::cammac::get_auth_indicators(subject_tkt, local_tgt);
             super::cammac::check_indicators(server.require_auth.as_deref(), &inds)?;
             inds
         } else {
@@ -768,14 +980,41 @@ impl<S: PrincipalStore> Kdc<S> {
             &indicators,
             true,
             None,
-            Some((&header.cname, &client_realm)),
+            Some((&header.cname, client_realm)),
             &server.name,
             kdc_time,
             &mut times,
         )?;
         if s4u2self.is_some() && !is_referral {
-            Self::s4u2self_forwardable(&server, &mut flags);
+            Self::s4u2self_forwardable(server, &mut flags);
         }
+
+        Ok(TgsTimes {
+            flags,
+            times,
+            indicators,
+        })
+    }
+
+    fn tgs_transited(
+        &self,
+        st: &TgsState<'_>,
+        hdr: &VerifiedHeader<'_>,
+        s4u: &S4uResolution,
+        flags: &mut TicketFlags,
+    ) -> Result<TransitedEncoding, KdcError> {
+        let (opts, is_crossrealm) = (st.opts, st.is_crossrealm);
+        let body = &st.req.req_body;
+        let VerifiedHeader {
+            ref header,
+            ref tkt_realm,
+            ..
+        } = *hdr;
+        let S4uResolution {
+            ref tkt_realm_str,
+            ref subject_realm,
+            ..
+        } = *s4u;
 
         // The transited list implied by the request (do_tgs_req.c:787-806):
         // unchanged unless this is a cross-realm request for a client of
@@ -815,14 +1054,68 @@ impl<S: PrincipalStore> Kdc<S> {
             )
             .is_ok()
         {
-            flags |= TicketFlags::TRANSITED_POLICY_CHECKED;
+            *flags |= TicketFlags::TRANSITED_POLICY_CHECKED;
         }
         if self.config.reject_bad_transit && !flags.contains(TicketFlags::TRANSITED_POLICY_CHECKED)
         {
             return Err(KdcError::new(KDC_ERR_POLICY, "BAD_TRANSIT"));
         }
+        Ok(transited)
+    }
 
-        // tgs_issue_ticket (do_tgs_req.c:955-1139).
+    /// tgs_issue_ticket (do_tgs_req.c:955-1139): the ticket, its authdata
+    /// and the encrypted reply.
+    fn build_tgs_reply(
+        &self,
+        st: &TgsState<'_>,
+        hdr: &VerifiedHeader<'_>,
+        s4u: &S4uResolution,
+        times: TgsTimes,
+        transited: TransitedEncoding,
+        ctx: &mut ErrorContext,
+    ) -> Result<Vec<u8>, KdcError> {
+        let TgsState {
+            req,
+            raw,
+            now,
+            opts,
+            sname,
+            ref local_tgt,
+            ref header_pac,
+            ref server,
+            is_referral,
+            is_crossrealm,
+            ..
+        } = *st;
+        let VerifiedHeader {
+            ref ap,
+            ref header_server,
+            ref header_key,
+            ref header,
+            ref auth,
+            ..
+        } = *hdr;
+        let S4uResolution {
+            ref s4u2self,
+            ref stkt,
+            ref u2u_tkt,
+            ref tkt_cname,
+            ref tkt_crealm,
+            ref tkt_realm_str,
+            ref subject_realm,
+            ref client,
+            ..
+        } = *s4u;
+        let TgsTimes {
+            flags,
+            times,
+            mut indicators,
+        } = times;
+        let subject_tkt = s4u.subject_tkt(header);
+        let body = &req.req_body;
+        let realm = &self.config.realm;
+        let permitted = self.permitted();
+
         // gen_session_key (do_tgs_req.c:337-362): for user-to-user, the
         // second ticket's session key enctype if the client asked for it.
         let u2u_etype = u2u_tkt
@@ -831,7 +1124,7 @@ impl<S: PrincipalStore> Kdc<S> {
             .filter(|e| body.etype.contains(e));
         ctx.audit_stage = crate::kdc::plugins::AuditStage::IssueTkt;
         let session_etype = u2u_etype
-            .or_else(|| select_session_keytype(&server, &body.etype, &permitted))
+            .or_else(|| select_session_keytype(server, &body.etype, &permitted))
             .ok_or_else(|| KdcError::new(KDC_ERR_ETYPE_NOSUPP, "BAD_ENCRYPTION_TYPE"))?;
         let session_key = random_key(session_etype)?;
         let server_key = server
@@ -874,9 +1167,9 @@ impl<S: PrincipalStore> Kdc<S> {
         // ticket's session key for user-to-user (do_tgs_req.c:1038-1043).
         self.issue_tgs_authdata(
             &mut part,
-            &server,
+            server,
             u2u_tkt.as_ref().map_or(&server_key.key, |e| &e.part.key),
-            &local_tgt,
+            local_tgt,
             body.enc_authorization_data
                 .as_ref()
                 .map(|e| (e, &subject_tkt.key, auth.subkey.as_ref())),
@@ -920,7 +1213,7 @@ impl<S: PrincipalStore> Kdc<S> {
                             .map_or(&server_key.key, |e| &e.part.key)
                             .clone(),
                     ),
-                    header_key: Some(stkt.as_ref().map_or(&header_key, |e| &e.key).clone()),
+                    header_key: Some(stkt.as_ref().map_or(header_key, |e| &e.key).clone()),
                     req_pkt: raw.to_vec(),
                     for_user: s4u2self
                         .as_ref()
@@ -929,7 +1222,7 @@ impl<S: PrincipalStore> Kdc<S> {
                     client_entry: client.clone(),
                     server_entry: Some(server.clone()),
                     header_server_entry: Some(
-                        stkt.as_ref().map_or(&header_server, |e| &e.server).clone(),
+                        stkt.as_ref().map_or(header_server, |e| &e.server).clone(),
                     ),
                 }
             },
@@ -969,7 +1262,7 @@ impl<S: PrincipalStore> Kdc<S> {
                 let outer = fast.wrap_reply(
                     s4u_rep,
                     &ticket,
-                    (&tkt_realm_str, &tkt_cname),
+                    (tkt_realm_str, tkt_cname),
                     initial_reply_key.keytype,
                     now,
                 )?;
