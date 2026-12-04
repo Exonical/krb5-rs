@@ -12,8 +12,7 @@
 //! Requires podman + both compose containers. Run with:
 //!   cargo test --all-features --test kdc_s4u_xrealm_live -- --ignored --test-threads=1
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use krb5_rs::kdc::{
@@ -30,7 +29,7 @@ use tokio::net::{TcpListener, UdpSocket};
 
 #[path = "common/mod.rs"]
 mod common;
-use common::kdc::container_cli;
+use common::kdc::{container_cli, exec_in, live_host};
 use common::krb_error::kdc_code_of;
 
 const OTHER_CONTAINER: &str = "krb5-rs-kdc-other-1";
@@ -45,10 +44,6 @@ const CONF: &str = "/tmp/xs4u-krb5.conf";
 /// Our client's impersonating service (TEST.REALM, known password).
 const CLIENT_SVC_PASSWORD: &str = "xs4u-client-svc-password";
 const OTHER_IMPERSONATOR: &str = "HTTP/xs4u.other.realm@OTHER.REALM";
-
-fn host() -> String {
-    std::env::var("KDC_LIVE_HOST").unwrap_or_else(|_| "192.168.127.254".into())
-}
 
 fn tgs(instance: &str) -> PrincipalName {
     PrincipalName::new_srv_inst("krbtgt", instance)
@@ -156,31 +151,6 @@ fn live() -> &'static Live {
     })
 }
 
-fn run(cmd: &str, stdin: Option<&str>) -> (i32, String) {
-    let mut child = Command::new(container_cli())
-        .args(["exec", "-i", OTHER_CONTAINER, "bash", "-c", cmd])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("container exec");
-    {
-        let mut pipe = child.stdin.take().expect("stdin");
-        if let Some(s) = stdin {
-            pipe.write_all(s.as_bytes()).expect("write stdin");
-        }
-    }
-    let out = child.wait_with_output().expect("wait");
-    (
-        out.status.code().unwrap_or(-1),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    )
-}
-
 /// The MIT KDC's log so far (it logs to stderr).
 fn other_kdc_log() -> String {
     let out = Command::new(container_cli())
@@ -206,19 +176,19 @@ fn setup() {
              dns_lookup_realm = false\n forwardable = true\n dns_canonicalize_hostname = false\n\
              [realms]\n {REALM} = {{\n  kdc = {}:{PORT}\n }}\n {OTHER_REALM} = {{\n  \
              kdc = 127.0.0.1:88\n }}\n",
-            host()
+            live_host()
         );
-        let (code, out) = run(&format!("cat > {CONF}"), Some(&conf));
+        let (code, out) = exec_in(OTHER_CONTAINER, &format!("cat > {CONF}"), Some(&conf));
         assert_eq!(code, 0, "write krb5.conf: {out}");
-        let (code, out) = run(
-            &format!("timeout 5 bash -c 'echo > /dev/tcp/{}/{PORT}'", host()),
+        let (code, out) = exec_in(OTHER_CONTAINER,
+            &format!("timeout 5 bash -c 'echo > /dev/tcp/{}/{PORT}'", live_host()),
             None,
         );
         assert_eq!(
             code,
             0,
             "container cannot reach {}:{PORT} ({out}); a host firewall rule may be required",
-            host()
+            live_host()
         );
         for q in [
             format!("delprinc -force {OTHER_IMPERSONATOR}"),
@@ -228,9 +198,9 @@ fn setup() {
             "addprinc -randkey HTTP/target.other.realm@OTHER.REALM".into(),
             "addprinc -randkey xuser@OTHER.REALM".into(),
         ] {
-            run(&format!("kadmin.local -q '{q}'"), None);
+            exec_in(OTHER_CONTAINER, &format!("kadmin.local -q '{q}'"), None);
         }
-        let (code, out) = run(
+        let (code, out) = exec_in(OTHER_CONTAINER,
             &format!("rm -f {OTHER_KEYTAB}; kadmin.local -q 'ktadd -k {OTHER_KEYTAB} {OTHER_IMPERSONATOR}'"),
             None,
         );
@@ -254,7 +224,8 @@ fn env(cc: &str) -> String {
 fn kinit_other(cc: &str) -> String {
     setup();
     let e = env(cc);
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} kinit -k -t {OTHER_KEYTAB} {OTHER_IMPERSONATOR}"),
         None,
     );
@@ -266,12 +237,13 @@ fn kinit_other(cc: &str) -> String {
 #[ignore = "requires podman + both compose containers"]
 fn mit_cross_realm_rbcd_into_our_realm_is_granted() {
     let e = kinit_other("/tmp/cc_xs4u_rbcd");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} kvno -I xuser@{OTHER_REALM} -P -S HTTP rbcd.test.realm"),
         None,
     );
     assert_eq!(code, 0, "kvno -P: {out}");
-    let (_, klist) = run(&format!("{e} klist"), None);
+    let (_, klist) = exec_in(OTHER_CONTAINER, &format!("{e} klist"), None);
     assert!(
         klist.contains(&format!("Ticket server: HTTP/rbcd.test.realm@{REALM}")),
         "{klist}"
@@ -286,7 +258,8 @@ fn mit_cross_realm_rbcd_into_our_realm_is_granted() {
 #[ignore = "requires podman + both compose containers"]
 fn mit_cross_realm_rbcd_into_our_realm_without_an_entry_is_refused() {
     let e = kinit_other("/tmp/cc_xs4u_norbcd");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} kvno -I xuser@{OTHER_REALM} -P -S HTTP norbcd.test.realm"),
         None,
     );
@@ -299,13 +272,15 @@ fn mit_cross_realm_rbcd_into_our_realm_without_an_entry_is_refused() {
 fn our_proxy_referral_passes_mits_cross_realm_evidence_checks() {
     setup();
     let e = env("/tmp/cc_xs4u_ours");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} kinit -k -t {OUR_KEYTAB} HTTP/xs4u.test.realm@{REALM}"),
         None,
     );
     assert_eq!(code, 0, "kinit -k: {out}");
     let before = other_kdc_log().len();
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} kvno -I tuser@{REALM} -P -S HTTP target.other.realm"),
         None,
     );
@@ -394,13 +369,15 @@ fn cross_realm_s4u2self_enterprise_request_is_unknown_to_mit_db_for_both_clients
 
     // MIT's own client fails the same way.
     let e = env("/tmp/cc_xs4u_self");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} kinit -k -t {OUR_KEYTAB} HTTP/xs4u.test.realm@{REALM}"),
         None,
     );
     assert_eq!(code, 0, "kinit -k: {out}");
     let before = other_kdc_log().len();
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        OTHER_CONTAINER,
         &format!("{e} kvno -I xuser@{OTHER_REALM} HTTP/xs4u.test.realm@{REALM}"),
         None,
     );

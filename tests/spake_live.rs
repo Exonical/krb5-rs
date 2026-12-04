@@ -9,8 +9,6 @@
 //! Run with:
 //!   cargo test --all-features --test spake_live -- --ignored --test-threads=1
 
-use std::io::Write;
-use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
 use krb5_rs::kdc::{serve_tcp, serve_udp, Kdc, KdcConfig, MemoryStore, PrincipalAttributes};
@@ -21,16 +19,12 @@ use tokio::net::{TcpListener, UdpSocket};
 
 #[path = "common/mod.rs"]
 mod common;
-use common::kdc::{kdc_host, kdc_send_to, KDC_CONTAINER};
+use common::kdc::{exec_in, kdc_host, kdc_send_to, live_host, KDC_CONTAINER};
 
 const REALM: &str = "SPAKE.REALM";
 const PORT: u16 = 10393;
 const PORT_OPTIMISTIC: u16 = 10398;
 const PASSWORD: &str = "spake-live-password";
-
-fn host() -> String {
-    std::env::var("KDC_LIVE_HOST").unwrap_or_else(|_| "192.168.127.254".into())
-}
 
 /// Drive our client against `addr`, returning every KDC reply.
 fn our_kinit(addr: &str, groups: &[Group]) -> Vec<Vec<u8>> {
@@ -176,31 +170,6 @@ fn live() {
     });
 }
 
-fn run(cmd: &str, stdin: Option<&str>) -> (i32, String) {
-    let mut child = Command::new(common::kdc::container_cli())
-        .args(["exec", "-i", KDC_CONTAINER, "bash", "-c", cmd])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("container exec");
-    {
-        let mut pipe = child.stdin.take().expect("stdin");
-        if let Some(s) = stdin {
-            pipe.write_all(s.as_bytes()).expect("write stdin");
-        }
-    }
-    let out = child.wait_with_output().expect("wait");
-    (
-        out.status.code().unwrap_or(-1),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    )
-}
-
 /// MIT `kinit sam` against our KDC on `port`, traced; `groups` is the
 /// client's `spake_preauth_groups`.
 fn mit_kinit(port: u16, groups: &str, password: &str) -> (i32, String) {
@@ -210,11 +179,12 @@ fn mit_kinit(port: u16, groups: &str, password: &str) -> (i32, String) {
         "[libdefaults]\n default_realm = {REALM}\n dns_lookup_kdc = false\n \
          dns_lookup_realm = false\n spake_preauth_groups = {groups}\n[realms]\n {REALM} = {{\n  \
          kdc = {}:{port}\n }}\n",
-        host()
+        live_host()
     );
-    let (code, out) = run(&format!("cat > {conf}"), Some(&text));
+    let (code, out) = exec_in(KDC_CONTAINER, &format!("cat > {conf}"), Some(&text));
     assert_eq!(code, 0, "write krb5.conf: {out}");
-    run(
+    exec_in(
+        KDC_CONTAINER,
         &format!(
             "KRB5_CONFIG={conf} KRB5CCNAME=/tmp/spake_cc_{port} KRB5_TRACE=/dev/stderr kinit sam"
         ),
@@ -270,7 +240,8 @@ fn mit_kinit_spake_wrong_password_fails() {
 
 /// MIT `kvno` for `service` with the cache `mit_kinit` left for `port`.
 fn mit_kvno(port: u16, service: &str) -> (i32, String) {
-    run(
+    exec_in(
+        KDC_CONTAINER,
         &format!(
             "KRB5_CONFIG=/tmp/spake-krb5-{port}.conf KRB5CCNAME=/tmp/spake_cc_{port} kvno {service}"
         ),
