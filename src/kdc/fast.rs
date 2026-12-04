@@ -59,7 +59,7 @@ impl KdcFastState {
         match (&self.armor_key, &self.strengthen_key) {
             (Some(_), Some(strengthen)) => {
                 fx_cf2(strengthen, b"strengthenkey", existing, b"replykey")
-                    .map_err(|_| KdcError::generic("FAST_REPLY_KEY"))
+                    .map_err(|e| KdcError::generic_from("FAST_REPLY_KEY", e))
             }
             _ => Ok(existing.clone()),
         }
@@ -84,14 +84,15 @@ impl KdcFastState {
         let strengthen = random_key(reply_etype)?;
         self.strengthen_key = Some(strengthen.clone());
 
-        let profile = find_etype(armor.keytype).map_err(|_| KdcError::generic("FAST_FINISHED"))?;
+        let profile =
+            find_etype(armor.keytype).map_err(|e| KdcError::generic_from("FAST_FINISHED", e))?;
         let ticket_der = rasn::der::encode(ticket)?;
         let ticket_checksum = Checksum {
             cksumtype: profile.checksum_type(),
             checksum: OctetString::from(
                 profile
                     .checksum(armor.key_bytes(), key_usage::FAST_FINISHED, &ticket_der)
-                    .map_err(|_| KdcError::generic("FAST_FINISHED"))?,
+                    .map_err(|e| KdcError::generic_from("FAST_FINISHED", e))?,
             ),
         };
         let response = KrbFastResponse {
@@ -116,14 +117,15 @@ fn encrypt_fast_reply(
     armor_key: &EncryptionKey,
     response: &KrbFastResponse,
 ) -> Result<PaData, KdcError> {
-    let profile = find_etype(armor_key.keytype).map_err(|_| KdcError::generic("FAST_ENCRYPT"))?;
+    let profile =
+        find_etype(armor_key.keytype).map_err(|e| KdcError::generic_from("FAST_ENCRYPT", e))?;
     let cipher = profile
         .encrypt(
             armor_key.key_bytes(),
             key_usage::FAST_REP,
             &rasn::der::encode(response)?,
         )
-        .map_err(|_| KdcError::generic("FAST_ENCRYPT"))?;
+        .map_err(|e| KdcError::generic_from("FAST_ENCRYPT", e))?;
     let reply = PaFxFastReply::ArmoredData(KrbFastArmoredRep {
         enc_fast_rep: EncryptedData {
             etype: armor_key.keytype,
@@ -255,7 +257,8 @@ impl<S: PrincipalStore> Kdc<S> {
                 Krb5Error::Ap(a) => KdcError::new(super::error::ap_error_code(a), "FIND_FAST"),
                 _ => KdcError::generic("FIND_FAST"),
             })?;
-        let ap: ApReq = rasn::der::decode(ap_bytes).map_err(|_| KdcError::generic("FIND_FAST"))?;
+        let ap: ApReq =
+            rasn::der::decode(ap_bytes).map_err(|e| KdcError::generic_from("FIND_FAST", e))?;
         let local_tgs = krbtgt_name(&self.config.realm)?;
         if !names_equal(&local_tgs, &ap.ticket.sname) {
             return Err(KdcError::new(
@@ -268,7 +271,7 @@ impl<S: PrincipalStore> Kdc<S> {
             .subkey
             .ok_or_else(|| KdcError::new(KDC_ERR_POLICY, "ap-request armor without subkey"))?;
         fx_cf2(&subkey, b"subkeyarmor", &rd.ticket.key, b"ticketarmor")
-            .map_err(|_| KdcError::generic("FIND_FAST"))
+            .map_err(|e| KdcError::generic_from("FIND_FAST", e))
     }
 
     /// `kdc_find_fast` (MIT fast_util.c:126-247). Returns the inner request
@@ -287,7 +290,7 @@ impl<S: PrincipalStore> Kdc<S> {
         };
         let PaFxFastRequest::ArmoredData(armored) =
             rasn::der::decode(fast_pa.padata_value.as_ref())
-                .map_err(|_| KdcError::generic(STATUS))?;
+                .map_err(|e| KdcError::generic_from(STATUS, e))?;
 
         let mut armor_key = None;
         if let Some(armor) = &armored.armor {
@@ -313,7 +316,7 @@ impl<S: PrincipalStore> Kdc<S> {
             armor_key = match (inputs.tgs_subkey, inputs.tgs_session) {
                 (Some(subkey), Some(session)) => Some(
                     fx_cf2(subkey, b"subkeyarmor", session, b"ticketarmor")
-                        .map_err(|_| KdcError::generic(STATUS))?,
+                        .map_err(|e| KdcError::generic_from(STATUS, e))?,
                 ),
                 _ => {
                     return Err(KdcError::new(
@@ -331,7 +334,8 @@ impl<S: PrincipalStore> Kdc<S> {
             nonce: req.req_body.nonce,
         });
 
-        let profile = find_etype(armor_key.keytype).map_err(|_| KdcError::generic(STATUS))?;
+        let profile =
+            find_etype(armor_key.keytype).map_err(|e| KdcError::generic_from(STATUS, e))?;
         if armored.enc_fast_req.etype != armor_key.keytype {
             return Err(KdcError::generic(STATUS));
         }
@@ -343,7 +347,7 @@ impl<S: PrincipalStore> Kdc<S> {
             )
             .map_err(|_| KdcError::new(KRB_AP_ERR_BAD_INTEGRITY, STATUS))?;
         let fast_req: KrbFastReq =
-            rasn::der::decode(&plain).map_err(|_| KdcError::generic(STATUS))?;
+            rasn::der::decode(&plain).map_err(|e| KdcError::generic_from(STATUS, e))?;
 
         // krb5_c_verify_checksum + krb5_c_is_keyed_cksum (:207-224).
         let cksum = &armored.req_checksum;

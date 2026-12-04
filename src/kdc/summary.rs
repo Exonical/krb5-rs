@@ -79,6 +79,9 @@ pub struct RequestSummary {
     /// The request repeated a recent packet and was answered from the
     /// lookaside cache instead of being processed.
     pub lookaside: Option<super::LookasideHit>,
+    /// For an error reply, the internal cause behind its status (e.g. the
+    /// store or crypto error), which the KRB-ERROR doesn't carry.
+    pub error_detail: Option<String>,
 }
 
 impl RequestSummary {
@@ -177,6 +180,7 @@ impl RequestSummary {
             gate_rejected,
             store_time: Duration::ZERO,
             lookaside: None,
+            error_detail: None,
         }
     }
 
@@ -377,11 +381,28 @@ mod tests {
                 status: Some("NEEDED_PREAUTH".into())
             }
         );
+        assert_eq!(s.error_detail, None);
         assert_eq!(
             s.log_line(peer()),
             "AS_REQ (4 etypes {aes256-cts-hmac-sha1-96(18), aes128-cts-hmac-sha1-96(17), aes256-cts-hmac-sha384-192(20), aes128-cts-hmac-sha256-128(19)}) 192.0.2.7: NEEDED_PREAUTH: \
              alice@R for krbtgt/R@R, Additional pre-authentication required"
         );
+    }
+
+    #[tokio::test]
+    async fn error_detail_records_the_cause_without_changing_the_reply() {
+        let kdc = kdc();
+        let data = [TAG_AS_REQ, 0x03, 0x30, 0x01, 0x00];
+        let (reply, s) = kdc.handle_summarized(&data, Transport::Tcp).await;
+        assert!(matches!(
+            &s.outcome,
+            Outcome::Error { status: Some(status), .. } if status == "ASN1_DECODE"
+        ));
+        assert!(s.error_detail.is_some_and(|d| !d.is_empty()));
+        let plain: KrbErrorMsg = rasn::der::decode(&kdc.handle(&data).await).expect("KRB-ERROR");
+        let summarized: KrbErrorMsg = rasn::der::decode(&reply).expect("KRB-ERROR");
+        assert_eq!(summarized.e_text, plain.e_text);
+        assert_eq!(summarized.e_data, plain.e_data);
     }
 
     #[tokio::test]

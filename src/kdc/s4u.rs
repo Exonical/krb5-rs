@@ -169,7 +169,7 @@ fn verify_s4u_x509_user(
     if verify_raw(&pa.cksum, key, KEYUSAGE_S4U_REQUEST, scratch) {
         return Ok(());
     }
-    let re = rasn::der::encode(&pa.user_id).map_err(|_| KdcError::generic(STATUS))?;
+    let re = rasn::der::encode(&pa.user_id).map_err(|e| KdcError::generic_from(STATUS, e))?;
     if verify_raw(&pa.cksum, key, KEYUSAGE_S4U_REQUEST, &re) {
         Ok(())
     } else {
@@ -184,7 +184,7 @@ fn pac_options_bits(padata: Option<&[PaData]>) -> Result<u32, KdcError> {
         return Ok(0);
     };
     let opts: PaPacOptions = rasn::der::decode(pa.padata_value.as_ref())
-        .map_err(|_| KdcError::generic("DECODE_PA_PAC_OPTIONS"))?;
+        .map_err(|e| KdcError::generic_from("DECODE_PA_PAC_OPTIONS", e))?;
     let mut bits = 0u32;
     for (i, b) in opts.flags.iter().by_vals().take(32).enumerate() {
         if b {
@@ -238,8 +238,8 @@ impl<S: PrincipalStore> Kdc<S> {
         let (mut user, user_realm, nonce, options, cksum_type, x509, cert_bytes);
         if let Some(pa) = find(PA_S4U_X509_USER) {
             let raw = pa.padata_value.as_ref();
-            let x: PaS4uX509User =
-                rasn::der::decode(raw).map_err(|_| KdcError::generic("DECODE_PA_S4U_X509_USER"))?;
+            let x: PaS4uX509User = rasn::der::decode(raw)
+                .map_err(|e| KdcError::generic_from("DECODE_PA_S4U_X509_USER", e))?;
             verify_s4u_x509_user(subkey.unwrap_or(session), raw, req.req_body.nonce, &x)?;
             cert_bytes = x
                 .user_id
@@ -266,7 +266,7 @@ impl<S: PrincipalStore> Kdc<S> {
             x509 = true;
         } else if let Some(pa) = find(PA_FOR_USER) {
             let f: PaForUser = rasn::der::decode(pa.padata_value.as_ref())
-                .map_err(|_| KdcError::generic("DECODE_PA_FOR_USER"))?;
+                .map_err(|e| KdcError::generic_from("DECODE_PA_FOR_USER", e))?;
             verify_for_user(session, &f)?;
             user = f.user_name;
             user_realm = text(&f.user_realm);
@@ -435,7 +435,7 @@ impl<S: PrincipalStore> Kdc<S> {
             options: (options != 0)
                 .then(|| rasn::types::BitString::from_slice(&options.to_be_bytes())),
         };
-        let der = rasn::der::encode(&user_id).map_err(|_| KdcError::generic(status))?;
+        let der = rasn::der::encode(&user_id).map_err(|e| KdcError::generic_from(status, e))?;
         let usage = if options != 0 {
             KEYUSAGE_S4U_REPLY
         } else {
@@ -453,7 +453,7 @@ impl<S: PrincipalStore> Kdc<S> {
         Ok(PaData {
             padata_type: PA_S4U_X509_USER,
             padata_value: rasn::der::encode(&pa)
-                .map_err(|_| KdcError::generic(status))?
+                .map_err(|e| KdcError::generic_from(status, e))?
                 .into(),
         })
     }
@@ -499,9 +499,9 @@ impl<S: PrincipalStore> Kdc<S> {
             && ticket.sname.name_string[1].as_bytes() == ticket.realm.as_bytes();
         let etype = (!local_tgs).then_some(ticket.enc_part.etype);
         let kvno = match ticket.enc_part.kvno {
-            Some(k) if k != 0 => {
-                KvnoSel::Exact(u32::try_from(k).map_err(|_| KdcError::generic("2ND_TKT_SERVER"))?)
-            }
+            Some(k) if k != 0 => KvnoSel::Exact(
+                u32::try_from(k).map_err(|e| KdcError::generic_from("2ND_TKT_SERVER", e))?,
+            ),
             _ => KvnoSel::Any,
         };
         let key = server
