@@ -18,6 +18,10 @@ pub enum Krb5Error {
     #[error("reply validation failed: {0}")]
     ReplyValidation(&'static str),
 
+    /// AS-REQ/TGS-REQ could not be built from the local configuration.
+    #[error("invalid request: {0}")]
+    InvalidRequest(&'static str),
+
     /// Decryption failed (wrong password or key).
     #[error("decryption failed")]
     DecryptionFailed,

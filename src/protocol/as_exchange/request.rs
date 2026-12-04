@@ -29,7 +29,7 @@ impl AsExchange {
         self.nonce = rand::random::<u32>() & 0x7FFF_FFFF;
 
         let realm = GeneralString::from_bytes(self.config.realm.as_bytes())
-            .map_err(|_| Krb5Error::ReplyValidation("invalid realm string"))?;
+            .map_err(|_| Krb5Error::InvalidRequest("invalid realm string"))?;
 
         // Build server principal: krbtgt/REALM
         let sname = self
@@ -43,12 +43,12 @@ impl AsExchange {
         // lifetimes count from there.
         let now = now_kerberos()
             .checked_add_signed(chrono::Duration::seconds(i64::from(self.config.start_time)))
-            .ok_or(Krb5Error::ReplyValidation("start time overflow"))?;
+            .ok_or(Krb5Error::InvalidRequest("start time overflow"))?;
         let till_dur = chrono::Duration::seconds(duration_secs_i64(self.config.tkt_lifetime));
         let till = match now.checked_add_signed(till_dur) {
             Some(t) => t,
             None => {
-                return Err(Krb5Error::ReplyValidation(
+                return Err(Krb5Error::InvalidRequest(
                     "ticket lifetime overflow when computing till",
                 ))
             }
@@ -60,7 +60,7 @@ impl AsExchange {
             match now.checked_add_signed(rtime_dur) {
                 Some(t) => Some(t),
                 None => {
-                    return Err(Krb5Error::ReplyValidation(
+                    return Err(Krb5Error::InvalidRequest(
                         "renewable lifetime overflow when computing rtime",
                     ))
                 }

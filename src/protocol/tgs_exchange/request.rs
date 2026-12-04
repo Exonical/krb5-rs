@@ -29,7 +29,7 @@ impl TgsExchange {
         // Build KDC-REQ-BODY
         let target_realm = self.tgt_target_realm();
         let realm = GeneralString::from_bytes(target_realm.as_bytes())
-            .map_err(|_| Krb5Error::ReplyValidation("invalid realm string"))?;
+            .map_err(|_| Krb5Error::InvalidRequest("invalid realm string"))?;
 
         let kdc_opts = match self.s4u_kdc_options() {
             Some(opts) => opts,
@@ -43,7 +43,7 @@ impl TgsExchange {
         // Request 10h lifetime; KDC will cap to its policy maximum
         let till = now_kerberos()
             .checked_add_signed(chrono::Duration::hours(10))
-            .ok_or(Krb5Error::ReplyValidation("till overflow"))?;
+            .ok_or(Krb5Error::InvalidRequest("till overflow"))?;
 
         let enc_authorization_data = match &self.authdata {
             Some(ad) => {
@@ -184,7 +184,7 @@ impl TgsExchange {
             .with_timezone(&UTC_OFFSET);
 
         let crealm = GeneralString::from_bytes(self.cur_tgt.crealm.as_bytes())
-            .map_err(|_| Krb5Error::ReplyValidation("invalid crealm string"))?;
+            .map_err(|_| Krb5Error::InvalidRequest("invalid crealm string"))?;
 
         let authenticator = Authenticator {
             authenticator_vno: 5,
