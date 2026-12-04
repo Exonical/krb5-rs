@@ -62,19 +62,18 @@ pub(super) fn chk_heimdal_seqnum(exp_seq: u32, in_seq: u32) -> bool {
 }
 
 /// Extract the RFC 4537 etype list from authenticator authdata
-/// (rd_req_dec.c:906-960 `decode_etype_list`): AD-IF_RELEVANT(1) is
-/// unwrapped; a bare KRB5_AUTHDATA_ETYPE_NEGOTIATION(129) element is
-/// also accepted.
+/// (rd_req_dec.c:906-960 `decode_etype_list`): AD_IF_RELEVANT is
+/// unwrapped; a bare AD_ETYPE_NEGOTIATION element is also accepted.
 pub(super) fn decode_etype_list(auth: &Authenticator) -> Vec<i32> {
     let Some(ad) = &auth.authorization_data else {
         return Vec::new();
     };
     for el in ad {
         match el.ad_type {
-            1 => {
+            AD_IF_RELEVANT => {
                 if let Ok(inner) = rasn::der::decode::<Vec<AuthorizationDataElement>>(&el.ad_data) {
                     for e in inner {
-                        if e.ad_type == 129 {
+                        if e.ad_type == AD_ETYPE_NEGOTIATION {
                             if let Ok(list) = rasn::der::decode::<Vec<i32>>(&e.ad_data) {
                                 return list;
                             }
@@ -82,7 +81,7 @@ pub(super) fn decode_etype_list(auth: &Authenticator) -> Vec<i32> {
                     }
                 }
             }
-            129 => {
+            AD_ETYPE_NEGOTIATION => {
                 if let Ok(list) = rasn::der::decode::<Vec<i32>>(&el.ad_data) {
                     return list;
                 }
@@ -124,8 +123,8 @@ pub(super) fn negotiate_etype(
 }
 
 /// mk_req_ext.c:332-405 `make_ap_authdata` + `make_etype_list`: build the
-/// AD-IF-RELEVANT element holding ETYPE_NEGOTIATION(129) and/or
-/// AP_OPTIONS(143) entries.
+/// AD_IF_RELEVANT element holding AD_ETYPE_NEGOTIATION and/or
+/// AD_AP_OPTIONS entries.
 pub(super) fn make_ap_authdata(
     desired: Option<&[i32]>,
     tkt_etype: i32,
@@ -143,22 +142,19 @@ pub(super) fn make_ap_authdata(
             }
             let list: Vec<i32> = desired[..count].to_vec();
             inner.push(AuthorizationDataElement {
-                ad_type: 129,
+                ad_type: AD_ETYPE_NEGOTIATION,
                 ad_data: OctetString::from(rasn::der::encode(&list)?),
             });
         }
     }
     if cbt {
-        inner.push(AuthorizationDataElement {
-            ad_type: 143,
-            ad_data: OctetString::from(0x4000u32.to_le_bytes().to_vec()),
-        });
+        inner.push(AuthorizationDataElement::cbt_ap_option());
     }
     if inner.is_empty() {
         return Ok(None);
     }
     Ok(Some(AuthorizationDataElement {
-        ad_type: 1,
+        ad_type: AD_IF_RELEVANT,
         ad_data: OctetString::from(rasn::der::encode(&inner)?),
     }))
 }
@@ -181,5 +177,49 @@ mod tests {
                 cipher[cipher.len() - cksum_len..]
             );
         }
+    }
+
+    #[test]
+    fn make_ap_authdata_cbt_wire_form() {
+        let el = make_ap_authdata(None, 18, true).expect("ok").expect("ok");
+        assert_eq!(el.ad_type, 1);
+        let inner = rasn::der::decode::<Vec<AuthorizationDataElement>>(&el.ad_data).expect("ok");
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].ad_type, 143);
+        assert_eq!(inner[0].ad_data.as_ref(), [0x00, 0x40, 0x00, 0x00]);
+        assert!(inner[0].is_cbt_ap_option());
+    }
+
+    #[test]
+    fn make_ap_authdata_etype_list_round_trips() {
+        let el = make_ap_authdata(Some(&[17, 18]), 18, false)
+            .expect("ok")
+            .expect("ok");
+        let inner = rasn::der::decode::<Vec<AuthorizationDataElement>>(&el.ad_data).expect("ok");
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].ad_type, 129);
+        assert!(!inner[0].is_cbt_ap_option());
+        assert!(make_ap_authdata(Some(&[18]), 18, false)
+            .expect("ok")
+            .is_none());
+    }
+
+    #[test]
+    fn is_cbt_ap_option_requires_exact_value() {
+        let mut el = AuthorizationDataElement::cbt_ap_option();
+        assert!(el.is_cbt_ap_option());
+        el.ad_data = OctetString::from(0x4001u32.to_le_bytes().to_vec());
+        assert!(!el.is_cbt_ap_option());
+        el = AuthorizationDataElement::cbt_ap_option();
+        el.ad_type = 1;
+        assert!(!el.is_cbt_ap_option());
+    }
+
+    #[test]
+    fn auth_data_type_ap_options() {
+        assert_eq!(AuthDataType::try_from(143), Ok(AuthDataType::ApOptions));
+        assert_eq!(AD_AP_OPTIONS, 143);
+        assert_eq!(AD_ETYPE_NEGOTIATION, 129);
+        assert_eq!(AD_IF_RELEVANT, 1);
     }
 }

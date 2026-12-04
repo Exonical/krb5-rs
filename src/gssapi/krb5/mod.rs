@@ -50,9 +50,6 @@ const USAGE_INITIATOR_SIGN: i32 = 25;
 const CKSUM_GSS_CBINDINGS: i32 = 0x8003;
 /// KRB5_GSS_FOR_CREDS_OPTION.
 const KRB5_GSS_FOR_CREDS_OPTION: u16 = 1;
-/// KERB_AP_OPTIONS_CBT (MS-KILE), stored little-endian in authdata.
-const AP_OPTIONS_CBT: u32 = 0x4000;
-const AD_AP_OPTIONS: i32 = 143;
 
 /// Channel bindings (gss_channel_bindings_struct).
 #[derive(Debug, Clone, PartialEq, Eq)]
