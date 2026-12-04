@@ -197,11 +197,16 @@ fn dec_password(s: &str) -> Result<String, StoreError> {
     if hex.len() % 2 != 0 {
         return Err(invalid("Password corrupt"));
     }
-    let bytes = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-        .collect::<Result<Vec<u8>, _>>()
-        .map_err(|_| invalid("Password corrupt"))?;
+    let bytes = hex
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
+        .collect::<Option<Vec<u8>>>()
+        .ok_or_else(|| invalid("Password corrupt"))?;
     String::from_utf8(bytes).map_err(|_| invalid("Password corrupt"))
 }
 
@@ -272,6 +277,15 @@ mod tests {
                 .servers,
             ["ldapi://"]
         );
+    }
+
+    #[test]
+    fn dec_password_rejects_corrupt_hex() {
+        assert_eq!(dec_password("{HEX}736563726574").unwrap(), "secret");
+        for bad in ["{HEX}7", "{HEX}zz", "{HEX}é", "{HEX}0é0"] {
+            assert!(dec_password(bad).is_err(), "{bad}");
+        }
+        assert!(dec_password("736563726574").is_err());
     }
 
     #[test]
