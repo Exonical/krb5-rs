@@ -16,7 +16,7 @@ use super::policy::{
 };
 use super::preauth::{
     enc_pa_rep_padata, encrypted_challenge_padata, etype_info2_padata, find_padata, hint_list_with,
-    select_client_key, verify_enc_timestamp, verify_encrypted_challenge,
+    select_client_key, verify_enc_timestamp, verify_encrypted_challenge, ClientKey,
 };
 use super::reqbody::raw_req_body;
 use super::spake::{self as kdc_spake, SpakeOutcome, KDC_ERR_MORE_PREAUTH_DATA_REQUIRED};
@@ -27,7 +27,7 @@ use crate::types::error_codes::*;
 use crate::types::{
     is_anonymous_name, AsRep, EncAsRepPart, EncKdcRepPart, EncTicketPart, EncryptedData,
     EncryptionKey, KdcOptions, KdcRep, KdcReq, KerberosFlags, LastReqEntry, PaData, PaDataType,
-    PrincipalName, TicketFlags, TransitedEncoding, ANONYMOUS_REALM,
+    PrincipalName, Realm, Ticket, TicketFlags, TransitedEncoding, ANONYMOUS_REALM,
 };
 
 /// `KRB5_NT_X500_PRINCIPAL`.
@@ -48,6 +48,44 @@ fn key_expiration(entry: &PrincipalEntry) -> Option<i64> {
 
 fn optional_time(t: i64) -> Option<crate::types::KerberosTime> {
     (t != 0).then(|| kerberos_time(t))
+}
+
+/// What `check_padata` learned from the request's preauth data; later
+/// stages read it to pick the reply key, flags and indicators.
+struct PreauthOutcome {
+    /// A recognized mechanism was present.
+    found: bool,
+    /// A mechanism verified.
+    ok: bool,
+    /// The first mechanism error.
+    saved: Option<KdcError>,
+    /// The encrypted-challenge KDC reply key.
+    challenge_key: Option<EncryptionKey>,
+    /// SPAKE K'[0], the strengthened reply key.
+    spake_key: Option<EncryptionKey>,
+    /// The SPAKE challenge for a MORE_PREAUTH_DATA_REQUIRED error.
+    spake_more: Option<PaData>,
+    /// Indicators from a verified OTP.
+    otp_indicators: Option<Vec<String>>,
+    pkinit_verified: Option<super::pkinit::Verified>,
+    /// Ticket flags the mechanisms add (PRE_AUTHENT, HW_AUTHENT).
+    flags: TicketFlags,
+}
+
+/// The issued ticket and reply inputs `build_as_reply` encodes.
+struct AsReply {
+    ticket: Ticket,
+    padata: Vec<PaData>,
+    part: EncTicketPart,
+    flags: KerberosFlags<TicketFlags>,
+    session_key: EncryptionKey,
+    cname: PrincipalName,
+    crealm: Realm,
+    sname: PrincipalName,
+    reply_etype: i32,
+    base_key: EncryptionKey,
+    key_expiration: Option<i64>,
+    anonymous: bool,
 }
 
 impl<S: PrincipalStore> Kdc<S> {
@@ -290,146 +328,22 @@ impl<S: PrincipalStore> Kdc<S> {
             outer_body.to_vec()
         };
         let pk_extras = self.pkinit_hint_extras(request, &local_tgt, now)?;
-        let mut pkinit_verified = None;
-
         // check_padata (kdc_preauth.c:1336-1377, 1176-1207).
         let armored = ctx.fast.as_ref().and_then(|f| f.armor_key.clone());
-        let mut pa_found = false;
-        let mut pa_ok = false;
-        let mut saved: Option<KdcError> = None;
-        let mut kdc_challenge_key = None;
-        let mut spake_key: Option<EncryptionKey> = None;
-        let mut spake_more: Option<PaData> = None;
-        let mut otp_indicators: Option<Vec<String>> = None;
-        let client_unparsed = crate::ccache::unparse_name(&client.name, &client.realm);
-        for pa in request.padata.iter().flatten() {
-            let verified = if pa.padata_type == PaDataType::EncTimestamp as i32 {
-                verify_enc_timestamp(pa, &client, &permitted, kdc_time, self.config.clockskew)
-                    .map(|()| None)
-            } else if pa.padata_type == PaDataType::EncryptedChallenge as i32 {
-                verify_encrypted_challenge(
-                    pa,
-                    &client,
-                    &body.etype,
-                    &permitted,
-                    armored.as_ref(),
-                    kdc_time,
-                    self.config.clockskew,
-                )
-                .map(Some)
-            } else if pa.padata_type == crate::spake::PA_SPAKE
-                && !self.config.spake_groups.is_empty()
-            {
-                match kdc_spake::verify(
-                    pa.padata_value.as_ref(),
-                    &self.config.spake_groups,
-                    client_key.as_ref().map(|k| &k.entry.key),
-                    &pk_body_der,
-                    &mut cookies,
-                ) {
-                    Ok(SpakeOutcome::Verified(k0)) => {
-                        spake_key = Some(k0);
-                        Ok(None)
-                    }
-                    Ok(SpakeOutcome::Challenge(ch)) => {
-                        spake_more.get_or_insert(ch);
-                        Err(KdcError::new(
-                            KDC_ERR_MORE_PREAUTH_DATA_REQUIRED,
-                            "MORE_PREAUTH_DATA_REQUIRED",
-                        ))
-                    }
-                    Err(e) => Err(e),
-                }
-            } else if let (true, Some(types)) = (
-                pa.padata_type == crate::otp::PA_OTP_REQUEST,
-                self.config.otp_token_types.as_deref(),
-            ) {
-                super::otp::verify(
-                    types,
-                    pa.padata_value.as_ref(),
-                    armored.as_ref(),
-                    &client_unparsed,
-                    client.otp.as_deref(),
-                    kdc_time,
-                    self.config.clockskew,
-                )
-                .await
-                .map(|ind| {
-                    otp_indicators = Some(ind);
-                    None
-                })
-            } else if pa.padata_type == crate::sam2::PA_SAM_RESPONSE_2
-                && self.securid_sam2.is_some()
-            {
-                // verify_*_data_2 set TKT_FLG_HW_AUTH on success.
-                self.sam2_verify(pa, &client).await.map(|()| {
-                    flags |= TicketFlags::HW_AUTHENT;
-                    None
-                })
-            } else {
-                let mut candidates = Vec::new();
-                let mut result = self.pkinit_verify(
-                    pa,
-                    request,
-                    raw,
-                    &pk_body_der,
-                    &local_tgt,
-                    client.pkinit_cert_match.as_deref(),
-                    &[],
-                    &mut candidates,
-                    now,
-                );
-                // MIT match_client (kdc_preauth.c): a certificate principal
-                // matches if the database maps it to the client, e.g. an alias.
-                if matches!(result, Some(Err(_))) {
-                    for (name, realm) in candidates {
-                        let Ok(Some(entry)) = self.lookup(&name, &realm, "LOOKING_UP_CLIENT").await
-                        else {
-                            continue;
-                        };
-                        if entry.realm == client.realm
-                            && entry.name.name_string == client.name.name_string
-                        {
-                            result = self.pkinit_verify(
-                                pa,
-                                request,
-                                raw,
-                                &pk_body_der,
-                                &local_tgt,
-                                client.pkinit_cert_match.as_deref(),
-                                &[(name, realm)],
-                                &mut Vec::new(),
-                                now,
-                            );
-                            break;
-                        }
-                    }
-                }
-                match result {
-                    None => continue,
-                    Some(Ok(v)) => {
-                        // pkinit_srv.c:602-603.
-                        if super::pkinit::hw_authent(&v) {
-                            flags |= TicketFlags::HW_AUTHENT;
-                        }
-                        pkinit_verified = Some(v);
-                        Ok(None)
-                    }
-                    Some(Err(e)) => Err(e),
-                }
-            };
-            pa_found = true;
-            match verified {
-                Ok(challenge_key) => {
-                    pa_ok = true;
-                    flags |= TicketFlags::PRE_AUTHENT;
-                    kdc_challenge_key = kdc_challenge_key.or(challenge_key);
-                }
-                Err(e) => {
-                    saved.get_or_insert(e);
-                }
-            }
-        }
+        let mut preauth = self
+            .check_padata(
+                request,
+                raw,
+                &pk_body_der,
+                &local_tgt,
+                &client,
+                client_key.as_ref(),
+                armored.as_ref(),
+                &mut cookies,
+                now,
+            )
+            .await;
+        flags |= preauth.flags;
         let hw_only = client
             .attributes
             .contains(PrincipalAttributes::REQUIRES_HW_AUTH);
@@ -454,13 +368,13 @@ impl<S: PrincipalStore> Kdc<S> {
             .ok()
             .flatten()
         };
-        if let (true, false, Some(mut err)) = (pa_found, pa_ok, saved) {
+        if let (true, false, Some(mut err)) = (preauth.found, preauth.ok, preauth.saved.take()) {
             // finish_preauth (do_as_req.c:434-466): PREAUTH_FAILED carries
             // the hint list.
             // maybe_add_etype_info2 (kdc_preauth.c:1149-1172) and the cookie
             // every error's e-data carries (do_as_req.c:785-795).
             if err.code == KDC_ERR_MORE_PREAUTH_DATA_REQUIRED {
-                let mut list: Vec<PaData> = spake_more.into_iter().collect();
+                let mut list: Vec<PaData> = preauth.spake_more.take().into_iter().collect();
                 if find_padata(request.padata.as_deref(), PaDataType::FxCookie).is_none() {
                     if let Some(ck) = &client_key {
                         list.push(etype_info2_padata(&client, ck)?);
@@ -520,13 +434,13 @@ impl<S: PrincipalStore> Kdc<S> {
         let server_key = server
             .find_key(None, KvnoSel::Highest, &permitted)
             .ok_or_else(|| KdcError::generic("FINDING_SERVER_KEY"))?;
-        let replaced = match &pkinit_verified {
+        let replaced = match &preauth.pkinit_verified {
             Some(v) => Some(self.pkinit_return(v, request, raw, &pk_body_der)?),
             None => None,
         };
         // replace_reply_key(armor key, is_strengthen = FALSE) from OTP
         // (otp/main.c:162-165): no etype-info2 for the replaced key.
-        let otp_key = armored.clone().filter(|_| otp_indicators.is_some());
+        let otp_key = armored.clone().filter(|_| preauth.otp_indicators.is_some());
         let client_key = client_key.filter(|_| replaced.is_none() && otp_key.is_none());
         let (reply_etype, base_key) = match (&replaced, &client_key) {
             (Some((_, key)), _) => (key.keytype, key.clone()),
@@ -543,12 +457,12 @@ impl<S: PrincipalStore> Kdc<S> {
         };
         // replace_reply_key(is_strengthen = TRUE) from SPAKE: K'[0] is the
         // reply key; etype-info2 is still returned.
-        let base_key = spake_key.clone().unwrap_or(base_key);
+        let base_key = preauth.spake_key.clone().unwrap_or(base_key);
 
         // return_padata (kdc_preauth.c:1438-1493): module padata (the KDC
         // challenge), then etype-info2 for the key.
         let mut reply_padata = Vec::new();
-        if let Some(key) = &kdc_challenge_key {
+        if let Some(key) = &preauth.challenge_key {
             reply_padata.push(encrypted_challenge_padata(key, now)?);
         }
         if let Some((pa, _)) = &replaced {
@@ -575,31 +489,7 @@ impl<S: PrincipalStore> Kdc<S> {
         };
 
         // check_kdcpolicy_as (do_as_req.c:214-223).
-        // Indicators asserted by the preauth mechanism that succeeded
-        // (add_auth_indicator, kdc_preauth.c:458; authind_add dedups).
-        let mut indicators: Vec<String> = Vec::new();
-        let mut add = |ind: &str| {
-            if !indicators.iter().any(|i| i == ind) {
-                indicators.push(ind.to_owned());
-            }
-        };
-        if spake_key.is_some() {
-            self.config.spake_indicators.iter().for_each(|i| add(i));
-        }
-        otp_indicators.iter().flatten().for_each(|i| add(i));
-        if kdc_challenge_key.is_some() {
-            if let Some(ai) = &self.config.encrypted_challenge_indicator {
-                add(ai);
-            }
-        }
-        #[cfg(feature = "pkinit")]
-        if let (Some(v), Some(pk)) = (&pkinit_verified, &self.config.pkinit) {
-            // Only a signed (non-anonymous) request (pkinit_srv.c:591).
-            if v.client_cert.is_some() {
-                v.certauth_indicators.iter().for_each(|i| add(i));
-                pk.indicators.iter().for_each(|i| add(i));
-            }
-        }
+        let mut indicators = self.collect_indicators(&preauth);
         self.check_kdcpolicy(
             &indicators,
             false,
@@ -667,6 +557,246 @@ impl<S: PrincipalStore> Kdc<S> {
         let ticket =
             encrypt_ticket_part(&server_key.key, Some(kvno), realm, tkt_sname.clone(), &part)?;
 
+        self.build_as_reply(
+            ctx,
+            request,
+            raw,
+            now,
+            AsReply {
+                ticket,
+                padata: reply_padata,
+                part,
+                flags: tkt_flags,
+                session_key,
+                cname: tkt_cname,
+                crealm: tkt_crealm,
+                sname: tkt_sname,
+                reply_etype,
+                base_key,
+                key_expiration: key_expiration(&client),
+                anonymous,
+            },
+        )
+    }
+
+    /// MIT `check_padata` (kdc_preauth.c:1336-1377, 1176-1207): runs every
+    /// recognized preauth mechanism in the request.
+    #[allow(clippy::too_many_arguments)]
+    async fn check_padata(
+        &self,
+        request: &KdcReq,
+        raw: &[u8],
+        pk_body_der: &[u8],
+        local_tgt: &PrincipalEntry,
+        client: &PrincipalEntry,
+        client_key: Option<&ClientKey>,
+        armored: Option<&EncryptionKey>,
+        cookies: &mut CookieState,
+        now: DateTime<Utc>,
+    ) -> PreauthOutcome {
+        let kdc_time = now.timestamp();
+        let body = &request.req_body;
+        let permitted = self.permitted();
+        let client_unparsed = crate::ccache::unparse_name(&client.name, &client.realm);
+        let mut out = PreauthOutcome {
+            found: false,
+            ok: false,
+            saved: None,
+            challenge_key: None,
+            spake_key: None,
+            spake_more: None,
+            otp_indicators: None,
+            pkinit_verified: None,
+            flags: TicketFlags::empty(),
+        };
+
+        for pa in request.padata.iter().flatten() {
+            let verified = if pa.padata_type == PaDataType::EncTimestamp as i32 {
+                verify_enc_timestamp(pa, client, &permitted, kdc_time, self.config.clockskew)
+                    .map(|()| None)
+            } else if pa.padata_type == PaDataType::EncryptedChallenge as i32 {
+                verify_encrypted_challenge(
+                    pa,
+                    client,
+                    &body.etype,
+                    &permitted,
+                    armored,
+                    kdc_time,
+                    self.config.clockskew,
+                )
+                .map(Some)
+            } else if pa.padata_type == crate::spake::PA_SPAKE
+                && !self.config.spake_groups.is_empty()
+            {
+                match kdc_spake::verify(
+                    pa.padata_value.as_ref(),
+                    &self.config.spake_groups,
+                    client_key.map(|k| &k.entry.key),
+                    pk_body_der,
+                    cookies,
+                ) {
+                    Ok(SpakeOutcome::Verified(k0)) => {
+                        out.spake_key = Some(k0);
+                        Ok(None)
+                    }
+                    Ok(SpakeOutcome::Challenge(ch)) => {
+                        out.spake_more.get_or_insert(ch);
+                        Err(KdcError::new(
+                            KDC_ERR_MORE_PREAUTH_DATA_REQUIRED,
+                            "MORE_PREAUTH_DATA_REQUIRED",
+                        ))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else if let (true, Some(types)) = (
+                pa.padata_type == crate::otp::PA_OTP_REQUEST,
+                self.config.otp_token_types.as_deref(),
+            ) {
+                super::otp::verify(
+                    types,
+                    pa.padata_value.as_ref(),
+                    armored,
+                    &client_unparsed,
+                    client.otp.as_deref(),
+                    kdc_time,
+                    self.config.clockskew,
+                )
+                .await
+                .map(|ind| {
+                    out.otp_indicators = Some(ind);
+                    None
+                })
+            } else if pa.padata_type == crate::sam2::PA_SAM_RESPONSE_2
+                && self.securid_sam2.is_some()
+            {
+                // verify_*_data_2 set TKT_FLG_HW_AUTH on success.
+                self.sam2_verify(pa, client).await.map(|()| {
+                    out.flags |= TicketFlags::HW_AUTHENT;
+                    None
+                })
+            } else {
+                let mut candidates = Vec::new();
+                let mut result = self.pkinit_verify(
+                    pa,
+                    request,
+                    raw,
+                    pk_body_der,
+                    local_tgt,
+                    client.pkinit_cert_match.as_deref(),
+                    &[],
+                    &mut candidates,
+                    now,
+                );
+                // MIT match_client (kdc_preauth.c): a certificate principal
+                // matches if the database maps it to the client, e.g. an alias.
+                if matches!(result, Some(Err(_))) {
+                    for (name, realm) in candidates {
+                        let Ok(Some(entry)) = self.lookup(&name, &realm, "LOOKING_UP_CLIENT").await
+                        else {
+                            continue;
+                        };
+                        if entry.realm == client.realm
+                            && entry.name.name_string == client.name.name_string
+                        {
+                            result = self.pkinit_verify(
+                                pa,
+                                request,
+                                raw,
+                                pk_body_der,
+                                local_tgt,
+                                client.pkinit_cert_match.as_deref(),
+                                &[(name, realm)],
+                                &mut Vec::new(),
+                                now,
+                            );
+                            break;
+                        }
+                    }
+                }
+                match result {
+                    None => continue,
+                    Some(Ok(v)) => {
+                        // pkinit_srv.c:602-603.
+                        if super::pkinit::hw_authent(&v) {
+                            out.flags |= TicketFlags::HW_AUTHENT;
+                        }
+                        out.pkinit_verified = Some(v);
+                        Ok(None)
+                    }
+                    Some(Err(e)) => Err(e),
+                }
+            };
+            out.found = true;
+            match verified {
+                Ok(challenge_key) => {
+                    out.ok = true;
+                    out.flags |= TicketFlags::PRE_AUTHENT;
+                    out.challenge_key = out.challenge_key.or(challenge_key);
+                }
+                Err(e) => {
+                    out.saved.get_or_insert(e);
+                }
+            }
+        }
+        out
+    }
+
+    /// Indicators asserted by the preauth mechanism that succeeded
+    /// (add_auth_indicator, kdc_preauth.c:458; authind_add dedups).
+    fn collect_indicators(&self, preauth: &PreauthOutcome) -> Vec<String> {
+        let mut indicators: Vec<String> = Vec::new();
+        let mut add = |ind: &str| {
+            if !indicators.iter().any(|i| i == ind) {
+                indicators.push(ind.to_owned());
+            }
+        };
+        if preauth.spake_key.is_some() {
+            self.config.spake_indicators.iter().for_each(|i| add(i));
+        }
+        preauth.otp_indicators.iter().flatten().for_each(|i| add(i));
+        if preauth.challenge_key.is_some() {
+            if let Some(ai) = &self.config.encrypted_challenge_indicator {
+                add(ai);
+            }
+        }
+        #[cfg(feature = "pkinit")]
+        if let (Some(v), Some(pk)) = (&preauth.pkinit_verified, &self.config.pkinit) {
+            // Only a signed (non-anonymous) request (pkinit_srv.c:591).
+            if v.client_cert.is_some() {
+                v.certauth_indicators.iter().for_each(|i| add(i));
+                pk.indicators.iter().for_each(|i| add(i));
+            }
+        }
+        indicators
+    }
+
+    /// The AS-REP for an issued ticket: FAST reply wrapping, encrypted
+    /// padata and the reply enc-part (do_as_req.c:301-330).
+    fn build_as_reply(
+        &self,
+        ctx: &mut ErrorContext,
+        request: &KdcReq,
+        raw: &[u8],
+        now: DateTime<Utc>,
+        reply: AsReply,
+    ) -> Result<Vec<u8>, KdcError> {
+        let body = &request.req_body;
+        let realm = &self.config.realm;
+        let AsReply {
+            ticket,
+            padata: reply_padata,
+            part,
+            flags: tkt_flags,
+            session_key,
+            cname: tkt_cname,
+            crealm: tkt_crealm,
+            sname: tkt_sname,
+            reply_etype,
+            base_key,
+            key_expiration,
+            anonymous,
+        } = reply;
+
         // kdc_fast_response_handle_padata / kdc_fast_handle_reply_key
         // (do_as_req.c:301-313).
         let mut outer_cname = tkt_cname.clone();
@@ -706,7 +836,7 @@ impl<S: PrincipalStore> Kdc<S> {
                 lr_value: kerberos_time(0),
             }],
             nonce: body.nonce,
-            key_expiration: key_expiration(&client).map(kerberos_time),
+            key_expiration: key_expiration.map(kerberos_time),
             flags: tkt_flags,
             authtime: part.authtime,
             starttime: part.starttime,
