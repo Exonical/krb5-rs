@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{CcCredential, CcError, Ccache, FileCcache, MatchCred, MatchFlags};
+use super::{cc_io, CcCredential, CcError, Ccache, FileCcache, MatchCred, MatchFlags};
 use crate::types::PrincipalName;
 
 /// A DIR cache: one FILE cache within a directory collection.
@@ -75,12 +75,7 @@ fn read_primary(dir: &Path) -> Result<Option<String>, CcError> {
     let data = match std::fs::read(&path) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(CcError::code(
-                "KRB5_CC_IO",
-                "Credentials cache I/O operation failed",
-            ))
-        }
+        Err(_) => return Err(cc_io()),
     };
     // fgets into a 64-byte buffer: the line and its newline fit in 63 bytes.
     let line = &data[..data.len().min(63)];
@@ -91,11 +86,7 @@ fn read_primary(dir: &Path) -> Result<Option<String>, CcError> {
         )
     };
     let Some(nl) = line.iter().position(|&b| b == b'\n') else {
-        return Err(if line.is_empty() {
-            CcError::code("KRB5_CC_IO", "Credentials cache I/O operation failed")
-        } else {
-            invalid()
-        });
+        return Err(if line.is_empty() { cc_io() } else { invalid() });
     };
     let name = std::str::from_utf8(&line[..nl]).map_err(|_| invalid())?;
     if !is_cache(name) || name.contains('/') || name.contains('\\') {
@@ -135,7 +126,7 @@ pub(crate) fn create_unique(prefix: &Path) -> std::io::Result<(PathBuf, std::fs:
 fn write_primary(dir: &Path, contents: &str) -> Result<(), CcError> {
     use std::io::Write;
     let primary = dir.join("primary");
-    let io = |_| CcError::code("KRB5_CC_IO", "Credentials cache I/O operation failed");
+    let io = |_| cc_io();
     let (tmp, mut f) = create_unique(&dir.join("primary.")).map_err(io)?;
     let r = writeln!(f, "{contents}")
         .and_then(|()| f.sync_all())
