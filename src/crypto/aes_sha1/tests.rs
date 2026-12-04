@@ -438,5 +438,8 @@ fn test_etype_registry() {
         "AES-256 mandatory checksum = hmac-sha1-96-aes256"
     );
 
-    assert!(matches!(find_etype(23), Err(CryptoError::UnsupportedEtype)));
+    assert!(matches!(
+        find_etype(23),
+        Err(CryptoError::UnsupportedEtype(23))
+    ));
 }

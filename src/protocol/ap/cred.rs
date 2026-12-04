@@ -51,10 +51,8 @@ impl AuthContext {
         };
         let der = rasn::der::encode(&encpart)?;
         let enc_data = if let Some(key) = &key {
-            let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
-            let cipher = profile
-                .encrypt(key.key_bytes(), key_usage::KRB_CRED_ENCPART, &der)
-                .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+            let profile = find_etype(key.keytype)?;
+            let cipher = profile.encrypt(key.key_bytes(), key_usage::KRB_CRED_ENCPART, &der)?;
             EncryptedData {
                 etype: key.keytype,
                 kvno: None,
@@ -75,7 +73,7 @@ impl AuthContext {
         };
         let out = rasn::der::encode(&cred_msg)?;
         if let Some(key) = &key {
-            let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+            let profile = find_etype(key.keytype)?;
             self.check_replay(None, replay_tag(profile, &enc_data.cipher))?;
         }
         self.bump_local_seq();
@@ -154,8 +152,7 @@ impl AuthContext {
         }
 
         if self.recv_subkey.is_some() || self.key.is_some() {
-            let profile = find_etype(cred_msg.enc_part.etype)
-                .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+            let profile = find_etype(cred_msg.enc_part.etype)?;
             self.check_replay(encpart.timestamp, replay_tag(profile, &cipher))?;
         }
         if self.flags.contains(AuthContextFlags::DO_SEQUENCE) {

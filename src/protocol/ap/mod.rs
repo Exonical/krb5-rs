@@ -238,10 +238,8 @@ pub fn encrypt_ticket_part(
     part: &EncTicketPart,
 ) -> Result<Ticket, Krb5Error> {
     let plain = rasn::der::encode(part)?;
-    let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
-    let cipher = profile
-        .encrypt(key.key_bytes(), key_usage::TICKET, &plain)
-        .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+    let profile = find_etype(key.keytype)?;
+    let cipher = profile.encrypt(key.key_bytes(), key_usage::TICKET, &plain)?;
     Ok(Ticket {
         tkt_vno: 5,
         realm: GeneralString::from_bytes(realm.as_bytes())
@@ -501,11 +499,9 @@ impl AuthContext {
     /// `k5_generate_and_save_subkey` (gen_save_subkey.c): random key of the
     /// given etype, stored as BOTH send and recv subkey.
     pub(crate) fn generate_and_save_subkey(&mut self, etype: i32) -> Result<(), Krb5Error> {
-        let profile = find_etype(etype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(etype)?;
         let rnd = generate_random(profile.key_bytes());
-        let kb = profile
-            .random_to_key(&rnd)
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let kb = profile.random_to_key(&rnd)?;
         let key = EncryptionKey::new(etype, kb.to_vec());
         self.send_subkey = Some(key.clone());
         self.recv_subkey = Some(key);

@@ -26,7 +26,7 @@ impl AuthContext {
             .clone()
             .or_else(|| self.key.clone())
             .ok_or(Krb5Error::ReplyValidation("no key"))?;
-        let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(key.keytype)?;
         let body = KrbSafeBody {
             user_data: OctetString::from(user_data.to_vec()),
             timestamp: ts,
@@ -47,9 +47,7 @@ impl AuthContext {
             cksum: zero.clone(),
         };
         let zerosafe_der = rasn::der::encode(&safe)?;
-        let sum = profile
-            .checksum(key.key_bytes(), key_usage::KRB_SAFE_CKSUM, &zerosafe_der)
-            .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let sum = profile.checksum(key.key_bytes(), key_usage::KRB_SAFE_CKSUM, &zerosafe_der)?;
         safe.cksum = Checksum {
             cksumtype: profile.checksum_type(),
             checksum: OctetString::from(sum),
@@ -156,7 +154,7 @@ impl AuthContext {
             .clone()
             .or_else(|| self.key.clone())
             .ok_or(Krb5Error::ReplyValidation("no key"))?;
-        let profile = find_etype(key.keytype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(key.keytype)?;
         let encpart = EncKrbPrivPart {
             user_data: OctetString::from(user_data.to_vec()),
             timestamp: ts,
@@ -174,8 +172,7 @@ impl AuthContext {
                 state,
             ),
             None => profile.encrypt(key.key_bytes(), key_usage::KRB_PRIV_ENCPART, &der),
-        }
-        .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        }?;
         let privmsg = KrbPriv {
             pvno: 5,
             msg_type: MessageType::KrbPriv as i32,
@@ -206,8 +203,7 @@ impl AuthContext {
             .clone()
             .or_else(|| self.key.clone())
             .ok_or(Krb5Error::ReplyValidation("no key"))?;
-        let profile =
-            find_etype(privmsg.enc_part.etype).map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+        let profile = find_etype(privmsg.enc_part.etype)?;
         let cipher = &privmsg.enc_part.cipher;
         let plain = match self.cstate.as_mut() {
             Some(state) => profile.decrypt_with_state(
