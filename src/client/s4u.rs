@@ -17,11 +17,6 @@ use crate::types::{KdcOptions, KerberosFlags, NameType, PrincipalName};
 use crate::Krb5Error;
 use rasn::types::GeneralString;
 
-/// `KRB5_NT_PRINCIPAL`.
-const NT_PRINCIPAL: i32 = 1;
-/// `KRB5_NT_X500_PRINCIPAL`.
-const NT_X500_PRINCIPAL: i32 = 6;
-
 impl<T: KdcTransport> KerberosClient<T> {
     pub(super) async fn run_tgs(&self, mut exchange: TgsExchange) -> Result<Credential, Krb5Error> {
         let mut kdc_reply = Vec::new();
@@ -118,7 +113,7 @@ impl<T: KdcTransport> KerberosClient<T> {
             req.client.clone()
         } else {
             PrincipalName {
-                name_type: NT_PRINCIPAL,
+                name_type: NameType::Principal as i32,
                 name_string: Vec::new(),
             }
         };
@@ -182,7 +177,7 @@ impl<T: KdcTransport> KerberosClient<T> {
             let empty = GeneralString::from_bytes(b"").expect("empty");
             (
                 PrincipalName {
-                    name_type: NT_X500_PRINCIPAL,
+                    name_type: NameType::X500Principal as i32,
                     name_string: vec![empty],
                 },
                 subject_cert.map(<[u8]>::to_vec),

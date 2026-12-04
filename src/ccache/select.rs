@@ -4,10 +4,7 @@
 
 use super::{cache_match, collection, unparse_name, AnyCcache, CcContext, CcError, Ccache};
 use crate::profile::Profile;
-use crate::types::PrincipalName;
-
-const NT_PRINCIPAL: i32 = 1;
-const NT_SRV_HST: i32 = 3;
+use crate::types::{NameType, PrincipalName};
 
 /// A client principal and realm.
 pub type Client = (PrincipalName, String);
@@ -93,7 +90,10 @@ pub fn cc_select(
 ) -> Result<Selection, CcError> {
     // The fallback host realm stands in for the referral realm.
     let mut srealm = srealm.to_string();
-    if srealm.is_empty() && server.name_type == NT_SRV_HST && server.name_string.len() == 2 {
+    if srealm.is_empty()
+        && server.name_type == NameType::SrvHst as i32
+        && server.name_string.len() == 2
+    {
         if let Some(p) = profile {
             if let Some(r) = crate::locate::fallback_host_realm(p, &comp(server, 1))
                 .into_iter()
@@ -307,7 +307,7 @@ fn parse_k5identity_line(
 }
 
 fn check_constraint(name: &str, value: &str, server: &PrincipalName, srealm: &str) -> bool {
-    let host_based = server.name_type == NT_SRV_HST && server.name_string.len() >= 2;
+    let host_based = server.name_type == NameType::SrvHst as i32 && server.name_string.len() >= 2;
     match name {
         "realm" => fnmatch(value, srealm),
         "service" => host_based && fnmatch(value, &comp(server, 0)),
@@ -404,7 +404,7 @@ pub(crate) fn parse_name(s: &str, defrealm: Option<&str>) -> Option<Client> {
         .collect::<Option<_>>()?;
     Some((
         PrincipalName {
-            name_type: NT_PRINCIPAL,
+            name_type: NameType::Principal as i32,
             name_string,
         },
         realm,
@@ -426,7 +426,7 @@ fn realm_choose(ctx: &CcContext, srealm: &str) -> Result<Choice, CcError> {
 }
 
 fn hostname_choose(ctx: &CcContext, server: &PrincipalName) -> Result<Choice, CcError> {
-    if server.name_type != NT_SRV_HST || server.name_string.len() < 2 {
+    if server.name_type != NameType::SrvHst as i32 || server.name_string.len() < 2 {
         return Ok(Choice::Pass);
     }
     let host = comp(server, 1).to_ascii_uppercase();
@@ -474,7 +474,7 @@ mod tests {
     fn k5identity_lines() {
         let host = PrincipalName::new_srv_inst("host", "LocalHost");
         let mut hst = host.clone();
-        hst.name_type = NT_SRV_HST;
+        hst.name_type = NameType::SrvHst as i32;
         let p = |l| parse_k5identity_line(l, &hst, "KRBTEST.COM", Some("DEF.REALM"));
         assert_eq!(
             p("alice@KRBTEST.COM realm=KRBTEST.COM").expect("alice").1,
