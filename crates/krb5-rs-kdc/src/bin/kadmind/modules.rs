@@ -14,7 +14,7 @@
 
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use krb5_rs::kdc::kdb::admin::AdminModules;
 use krb5_rs::kdc::kdb::kadm5::code;
@@ -32,6 +32,48 @@ static CALLS: Mutex<()> = Mutex::new(());
 
 fn calls() -> MutexGuard<'static, ()> {
     CALLS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A shared-library module's `close` or `fini` with its data, run once:
+/// when the module is dropped or at [`close_all`], whichever is first.
+struct Teardown(Mutex<Option<(unsafe extern "C" fn(*mut c_void), *mut c_void)>>);
+
+// SAFETY: the data is only passed to its own module's function, holding
+// `CALLS`.
+unsafe impl Send for Teardown {}
+// SAFETY: see `Send`.
+unsafe impl Sync for Teardown {}
+
+impl Teardown {
+    fn run(&self) {
+        let pending = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((f, data)) = pending {
+            let _calls = calls();
+            // SAFETY: f is the module's own function, given its own data.
+            unsafe { f(data) };
+        }
+    }
+}
+
+/// The teardowns of the loaded modules, in load order.
+static OPEN: Mutex<Vec<Weak<Teardown>>> = Mutex::new(Vec::new());
+
+fn teardown(f: Option<unsafe extern "C" fn(*mut c_void)>, data: *mut c_void) -> Arc<Teardown> {
+    let t = Arc::new(Teardown(Mutex::new(f.map(|f| (f, data)))));
+    let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+    open.retain(|w| w.strong_count() > 0);
+    open.push(Arc::downgrade(&t));
+    t
+}
+
+/// `kadm5_destroy` before exiting: close every loaded module still open,
+/// in load order, even while handles to it are still held.
+#[allow(dead_code)]
+pub fn close_all() {
+    let open = std::mem::take(&mut *OPEN.lock().unwrap_or_else(PoisonError::into_inner));
+    for t in open.iter().filter_map(Weak::upgrade) {
+        t.run();
+    }
 }
 
 /// A static binary cannot load shared libraries (static musl has no
@@ -98,6 +140,7 @@ struct DynPwQual {
     name: String,
     vt: PwQualVtable,
     data: *mut c_void,
+    teardown: Arc<Teardown>,
     _lib: libloading::Library,
 }
 
@@ -108,11 +151,7 @@ unsafe impl Sync for DynPwQual {}
 
 impl Drop for DynPwQual {
     fn drop(&mut self) {
-        if let Some(close) = self.vt.close {
-            let _calls = calls();
-            // SAFETY: close is the module's own function, given its own data.
-            unsafe { close(self.data) };
-        }
+        self.teardown.run();
     }
 }
 
@@ -240,6 +279,7 @@ struct DynHook {
     name: String,
     vt: HookVtable,
     data: Data,
+    teardown: Arc<Teardown>,
     _lib: libloading::Library,
 }
 
@@ -250,11 +290,7 @@ unsafe impl Sync for DynHook {}
 
 impl Drop for DynHook {
     fn drop(&mut self) {
-        if let Some(fini) = self.vt.fini {
-            let _calls = calls();
-            // SAFETY: fini is the module's own function, given its own data.
-            unsafe { fini(self.data) };
-        }
+        self.teardown.run();
     }
 }
 
@@ -486,6 +522,7 @@ fn load_pwqual(
     }
     Ok(Some(DynPwQual {
         name: name.to_string(),
+        teardown: teardown(vt.close, data),
         vt,
         data,
         _lib: lib,
@@ -526,6 +563,7 @@ fn load_hook(name: &str, path: &Path, log: &Logger) -> Result<Option<DynHook>, S
     }
     Ok(Some(DynHook {
         name: name.to_string(),
+        teardown: teardown(vt.fini, data),
         vt,
         data,
         _lib: lib,
