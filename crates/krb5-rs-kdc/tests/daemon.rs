@@ -18,6 +18,7 @@ use krb5_rs::protocol::{
 use krb5_rs::transport::{KdcTransport, TcpTransport, UdpTransport};
 use krb5_rs::types::PrincipalName;
 use krb5_rs::Krb5Error;
+use tempfile::TempDir;
 
 const REALM: &str = "DAEMON.TEST";
 const PASSWORD: &str = "alice-password";
@@ -26,25 +27,11 @@ fn service() -> PrincipalName {
     PrincipalName::new_srv_hst("HTTP", "server.daemon.test")
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("krb5rs_kdcd_{}_{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        Self(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("krb5rs_kdcd_{tag}_"))
+        .tempdir()
+        .expect("temp dir")
 }
 
 fn slash(p: &Path) -> String {
@@ -54,7 +41,7 @@ fn slash(p: &Path) -> String {
 /// Create kdc.conf plus a database and stash holding alice, krbtgt and a
 /// service, the way `krb5-rs-kdb` would.
 fn make_realm(dir: &TempDir) -> PathBuf {
-    let conf_path = dir.path("kdc.conf");
+    let conf_path = dir.path().join("kdc.conf");
     std::fs::write(
         &conf_path,
         format!(
@@ -62,8 +49,8 @@ fn make_realm(dir: &TempDir) -> PathBuf {
              max_life = 24h\n  max_renewable_life = 7d\n  \
              supported_enctypes = aes256-cts-hmac-sha1-96:normal aes128-cts-hmac-sha1-96:normal\n }}\n\
              [dbmodules]\n {REALM} = {{\n  db_library = krb5-rs-file\n }}\n",
-            slash(&dir.path("principal")),
-            slash(&dir.path("stash")),
+            slash(&dir.path().join("principal")),
+            slash(&dir.path().join("stash")),
         ),
     )
     .expect("write kdc.conf");
@@ -236,7 +223,7 @@ async fn tgs_exchange<T: KdcTransport>(t: &T, tgt: &Credential) -> Result<Creden
 
 #[tokio::test]
 async fn serves_as_and_tgs_over_udp_and_tcp_and_logs_each_request() {
-    let dir = TempDir::new("serve");
+    let dir = temp_dir("serve");
     let conf = make_realm(&dir);
     let daemon = Daemon::start(&conf, &[]);
 
@@ -275,7 +262,7 @@ async fn serves_as_and_tgs_over_udp_and_tcp_and_logs_each_request() {
 
 #[tokio::test]
 async fn failed_requests_are_logged_with_mits_status() {
-    let dir = TempDir::new("fail");
+    let dir = temp_dir("fail");
     let conf = make_realm(&dir);
     let daemon = Daemon::start(&conf, &[]);
     let config = AsExchangeConfig::new(PrincipalName::new_principal("nobody"), REALM);
@@ -298,10 +285,13 @@ async fn failed_requests_are_logged_with_mits_status() {
 
 #[test]
 fn bad_configuration_exits_non_zero_with_a_message() {
-    let dir = TempDir::new("bad");
+    let dir = temp_dir("bad");
     let out = Command::new(env!("CARGO_BIN_EXE_krb5-rs-kdc"))
         .arg("-n")
-        .args(["--config", &dir.path("missing.conf").to_string_lossy()])
+        .args([
+            "--config",
+            &dir.path().join("missing.conf").to_string_lossy(),
+        ])
         .output()
         .expect("run");
     assert!(!out.status.success());
@@ -338,7 +328,7 @@ fn wait_exit(child: &mut Child, limit: Duration) -> std::process::ExitStatus {
 #[cfg(unix)]
 #[test]
 fn sigterm_exits_cleanly_after_the_timeout_with_an_idle_tcp_connection() {
-    let dir = TempDir::new("term_idle");
+    let dir = temp_dir("term_idle");
     let conf = make_realm(&dir);
     let mut daemon = Daemon::start(&conf, &["--shutdown-timeout", "2"]);
     // A connection that never sends a request.
@@ -360,7 +350,7 @@ fn sigterm_exits_cleanly_after_the_timeout_with_an_idle_tcp_connection() {
 #[test]
 fn sigterm_and_sigint_exit_promptly_when_idle() {
     for signal in ["TERM", "INT"] {
-        let dir = TempDir::new(&format!("term_{signal}"));
+        let dir = temp_dir(&format!("term_{signal}"));
         let conf = make_realm(&dir);
         let mut daemon = Daemon::start(&conf, &[]);
         let started = Instant::now();
@@ -374,20 +364,20 @@ fn sigterm_and_sigint_exit_promptly_when_idle() {
 
 #[tokio::test]
 async fn master_password_file_replaces_the_stash() {
-    let dir = TempDir::new("mpf");
-    let conf = dir.path("kdc.conf");
+    let dir = temp_dir("mpf");
+    let conf = dir.path().join("kdc.conf");
     std::fs::write(
         &conf,
         format!(
             "[logging]\n kdc = STDERR\n[realms]\n {REALM} = {{\n  database_name = {}\n  key_stash_file = {}\n  \
              supported_enctypes = aes256-cts-hmac-sha1-96:normal\n }}\n",
-            slash(&dir.path("principal")),
-            slash(&dir.path("stash")),
+            slash(&dir.path().join("principal")),
+            slash(&dir.path().join("stash")),
         ),
     )
     .expect("kdc.conf");
-    let master = dir.path("master");
-    let alice = dir.path("alice-pw");
+    let master = dir.path().join("master");
+    let alice = dir.path().join("alice-pw");
     std::fs::write(&master, "master-secret\n").expect("master");
     std::fs::write(&alice, PASSWORD).expect("password");
     let out = Command::new(env!("CARGO_BIN_EXE_krb5-rs-kdb"))
@@ -407,7 +397,7 @@ async fn master_password_file_replaces_the_stash() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(!dir.path("stash").exists(), "no stash was requested");
+    assert!(!dir.path().join("stash").exists(), "no stash was requested");
 
     // Without the stash or the flag the daemon cannot start.
     let out = Command::new(env!("CARGO_BIN_EXE_krb5-rs-kdc"))
@@ -493,7 +483,7 @@ async fn attempt(addr: std::net::SocketAddr, user: &str, password: &str) -> Resu
 async fn metrics_endpoint_scrapes_low_cardinality_data_without_principal_or_key_material() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let dir = TempDir::new("metrics");
+    let dir = temp_dir("metrics");
     let conf = make_realm(&dir);
     let daemon = Daemon::start(&conf, &["--metrics-listen", "127.0.0.1:0"]);
     assert_eq!(attempt(daemon.tcp, "alice", PASSWORD).await, Ok(()));
@@ -559,7 +549,7 @@ async fn metrics_endpoint_scrapes_low_cardinality_data_without_principal_or_key_
 
 #[tokio::test]
 async fn lockout_policy_from_the_database_applies_in_the_daemon() {
-    let dir = TempDir::new("lockout");
+    let dir = temp_dir("lockout");
     let conf = make_realm(&dir);
     kdb_run(
         &conf,
@@ -600,13 +590,13 @@ async fn the_daemon_serves_from_a_turso_replica_selected_by_db_library() {
     };
     use krb5_rs_kdb_turso::{TursoOptions, TursoReplica};
 
-    let dir = TempDir::new("turso");
+    let dir = temp_dir("turso");
     let conf = make_realm(&dir);
     let kdc_conf = Profile::load(&conf).expect("kdc.conf");
     let cfg = RealmConfig::from_profiles(&kdc_conf, None, REALM).expect("realm config");
     let key = master_key_from_password(REALM, "master", cfg.master_key_type).expect("master key");
     let store = FileStore::open(&cfg.database_name, &key).expect("open file store");
-    let replica_dir = dir.path("replica");
+    let replica_dir = dir.path().join("replica");
     {
         let replica = TursoReplica::open(&replica_dir, TursoOptions::default(), key.clone())
             .await
@@ -750,10 +740,10 @@ async fn kdcpolicy_and_audit_modules_like_mit() {
     use krb5_rs::kdc::plugins::rpc;
     use std::os::unix::net::UnixListener;
 
-    let dir = TempDir::new("plugins");
+    let dir = temp_dir("plugins");
     let conf = make_realm(&dir);
-    let policy_sock = dir.path("policy.sock");
-    let audit_sock = dir.path("audit.sock");
+    let policy_sock = dir.path().join("policy.sock");
+    let audit_sock = dir.path().join("audit.sock");
     let pl = UnixListener::bind(&policy_sock).expect("bind");
     std::thread::spawn(move || {
         for s in pl.incoming().map_while(Result::ok) {
@@ -853,15 +843,15 @@ async fn kdcpolicy_and_audit_modules_like_mit() {
 
 /// Two realms in one kdc.conf, each with its own database and stash.
 fn make_two_realms(dir: &TempDir, realms: [&str; 2]) -> PathBuf {
-    let conf_path = dir.path("kdc.conf");
+    let conf_path = dir.path().join("kdc.conf");
     let mut text = String::from("[logging]\n kdc = STDERR\n[realms]\n");
     let mut dbmodules = String::from("[dbmodules]\n");
     for realm in realms {
         text.push_str(&format!(
             " {realm} = {{\n  database_name = {}\n  key_stash_file = {}\n  \
              supported_enctypes = aes256-cts-hmac-sha1-96:normal\n }}\n",
-            slash(&dir.path(&format!("{realm}.db"))),
-            slash(&dir.path(&format!("{realm}.stash"))),
+            slash(&dir.path().join(format!("{realm}.db"))),
+            slash(&dir.path().join(format!("{realm}.stash"))),
         ));
         dbmodules.push_str(&format!(
             " {realm} = {{\n  db_library = krb5-rs-file\n }}\n"
@@ -907,7 +897,7 @@ async fn as_in<T: KdcTransport>(t: &T, realm: &str) -> Result<Credential, Krb5Er
 #[tokio::test]
 async fn several_realms_are_served_from_one_process_like_mit() {
     let realms = ["MULTI-A.TEST", "MULTI-B.TEST"];
-    let dir = TempDir::new("multi");
+    let dir = temp_dir("multi");
     let conf = make_two_realms(&dir, realms);
     let daemon = Daemon::start(&conf, &["-r", realms[0], "-r", realms[1]]);
     for realm in realms {
@@ -942,9 +932,9 @@ fn mit_usage_for_a_bad_option() {
 #[cfg(target_os = "linux")]
 #[test]
 fn pid_file_and_detaching_like_mit() {
-    let dir = TempDir::new("pidfile");
+    let dir = temp_dir("pidfile");
     let conf = make_realm(&dir);
-    let pid_path = dir.path("kdc.pid");
+    let pid_path = dir.path().join("kdc.pid");
     let status = Command::new(env!("CARGO_BIN_EXE_krb5-rs-kdc"))
         .args([
             "--config",

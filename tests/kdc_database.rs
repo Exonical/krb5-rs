@@ -2,8 +2,6 @@
 //! Persistent principal database and admin operations (MIT kdb5_util /
 //! kadmin.local semantics), plus end-to-end use through the KDC.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use krb5_rs::crypto::{find_etype, SaltType};
@@ -17,41 +15,24 @@ use krb5_rs::protocol::{
 };
 use krb5_rs::types::PrincipalName;
 use krb5_rs::Krb5Error;
+use tempfile::TempDir;
 
 const REALM: &str = "DB.REALM";
 
-struct TmpDir(PathBuf);
-
-impl TmpDir {
-    fn new() -> Self {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "krb5rs_kdb_{}_{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("tmp dir");
-        Self(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-
-    fn files(&self) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(&self.0)
-            .expect("read_dir")
-            .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
-            .collect();
-        v.sort();
-        v
-    }
+fn temp_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("krb5rs_kdb_")
+        .tempdir()
+        .expect("temp dir")
 }
 
-impl Drop for TmpDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn files(dir: &TempDir) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
+        .collect();
+    v.sort();
+    v
 }
 
 fn master() -> krb5_rs::types::EncryptionKey {
@@ -66,9 +47,9 @@ fn name(s: &str) -> PrincipalName {
     PrincipalName::new_principal(s)
 }
 
-fn setup() -> (TmpDir, FileStore) {
-    let dir = TmpDir::new();
-    let store = FileStore::create(&dir.path("principal"), REALM, &master()).expect("create");
+fn setup() -> (TempDir, FileStore) {
+    let dir = temp_dir();
+    let store = FileStore::create(&dir.path().join("principal"), REALM, &master()).expect("create");
     (dir, store)
 }
 
@@ -101,7 +82,7 @@ async fn file_store_create_then_open_round_trips_keys_and_salts() {
         .expect("s2k");
     assert_eq!(before.keys[0].key.key_bytes(), expected.as_slice());
 
-    let reopened = FileStore::open(&dir.path("principal"), &master()).expect("open");
+    let reopened = FileStore::open(&dir.path().join("principal"), &master()).expect("open");
     let after = reopened
         .lookup(&name("alice"), REALM)
         .await
@@ -132,7 +113,7 @@ async fn file_store_create_then_open_round_trips_keys_and_salts() {
 fn file_store_open_with_wrong_master_key_fails() {
     let (dir, _store) = setup();
     let wrong = master_key_from_password(REALM, "not-the-password", 18).expect("key");
-    let err = FileStore::open(&dir.path("principal"), &wrong)
+    let err = FileStore::open(&dir.path().join("principal"), &wrong)
         .err()
         .expect("must fail");
     assert!(
@@ -145,7 +126,7 @@ fn file_store_open_with_wrong_master_key_fails() {
 #[test]
 fn file_store_create_refuses_to_overwrite_existing_database() {
     let (dir, _store) = setup();
-    assert!(FileStore::create(&dir.path("principal"), REALM, &master()).is_err());
+    assert!(FileStore::create(&dir.path().join("principal"), REALM, &master()).is_err());
 }
 
 #[tokio::test]
@@ -164,7 +145,7 @@ async fn file_store_single_byte_corruption_never_yields_a_wrong_key() {
         .await
         .expect("lookup")
         .expect("present");
-    let path = dir.path("principal");
+    let path = dir.path().join("principal");
     let pristine = std::fs::read(&path).expect("read");
 
     let mut decrypt_failures = 0;
@@ -201,7 +182,7 @@ async fn file_store_single_byte_corruption_never_yields_a_wrong_key() {
 #[tokio::test]
 async fn file_store_write_by_second_instance_is_seen_by_first() {
     let (dir, first) = setup();
-    let second = FileStore::open(&dir.path("principal"), &master()).expect("open");
+    let second = FileStore::open(&dir.path().join("principal"), &master()).expect("open");
     assert!(first
         .lookup(&name("late"), REALM)
         .await
@@ -233,16 +214,19 @@ async fn file_store_write_by_second_instance_is_seen_by_first() {
 #[test]
 fn file_store_lock_file_blocks_writes_without_corrupting() {
     let (dir, store) = setup();
-    let before = std::fs::read(dir.path("principal")).expect("read");
-    std::fs::write(dir.path("principal.lock"), b"").expect("lock");
+    let before = std::fs::read(dir.path().join("principal")).expect("read");
+    std::fs::write(dir.path().join("principal.lock"), b"").expect("lock");
     let err = Admin::new(&store, keysalts())
         .add_principal(&name("x"), REALM, Some("pw"), &PrincipalOptions::default())
         .expect_err("locked");
     assert!(err.message().contains("locked"), "{}", err.message());
-    assert_eq!(std::fs::read(dir.path("principal")).expect("read"), before);
-    assert!(!dir.files().iter().any(|f| f.ends_with(".tmp")));
-    std::fs::remove_file(dir.path("principal.lock")).expect("unlock");
-    assert!(FileStore::open(&dir.path("principal"), &master()).is_ok());
+    assert_eq!(
+        std::fs::read(dir.path().join("principal")).expect("read"),
+        before
+    );
+    assert!(!files(&dir).iter().any(|f| f.ends_with(".tmp")));
+    std::fs::remove_file(dir.path().join("principal.lock")).expect("unlock");
+    assert!(FileStore::open(&dir.path().join("principal"), &master()).is_ok());
     Admin::new(&store, keysalts())
         .add_principal(&name("x"), REALM, Some("pw"), &PrincipalOptions::default())
         .expect("addprinc after unlock");
@@ -254,20 +238,20 @@ fn file_store_leaves_no_tmp_or_lock_files_after_writes() {
     Admin::new(&store, keysalts())
         .add_principal(&name("a"), REALM, None, &PrincipalOptions::default())
         .expect("addprinc");
-    assert_eq!(dir.files(), vec!["principal".to_string()]);
+    assert_eq!(files(&dir), vec!["principal".to_string()]);
 }
 
 #[test]
 fn stash_round_trips_master_key() {
-    let dir = TmpDir::new();
+    let dir = temp_dir();
     let key = master();
-    write_stash(&dir.path("stash"), REALM, &key).expect("write");
-    let got = read_stash(&dir.path("stash"), REALM).expect("read");
+    write_stash(&dir.path().join("stash"), REALM, &key).expect("write");
+    let got = read_stash(&dir.path().join("stash"), REALM).expect("read");
     assert_eq!(
         (got.keytype, got.key_bytes()),
         (key.keytype, key.key_bytes())
     );
-    assert_eq!(dir.files(), vec!["stash".to_string()]);
+    assert_eq!(files(&dir), vec!["stash".to_string()]);
 }
 
 #[tokio::test]
@@ -381,7 +365,7 @@ async fn admin_ktadd_randomizes_by_default_and_norandkey_keeps_keys() {
         .expect("lookup")
         .expect("present");
 
-    let kt_path = dir.path("svc.keytab");
+    let kt_path = dir.path().join("svc.keytab");
     assert_eq!(
         admin
             .ktadd(&svc, REALM, &kt_path, false)
@@ -400,7 +384,7 @@ async fn admin_ktadd_randomizes_by_default_and_norandkey_keeps_keys() {
         assert_eq!(e.key.key_bytes(), db.key.key_bytes());
     }
 
-    let kt2 = dir.path("svc2.keytab");
+    let kt2 = dir.path().join("svc2.keytab");
     assert_eq!(admin.ktadd(&svc, REALM, &kt2, true).expect("ktadd"), 2);
     let new = store
         .lookup(&svc, REALM)
@@ -516,7 +500,7 @@ async fn kdc_over_file_store_serves_as_tgs_and_ktadd_keytab_authenticates() {
     admin
         .add_principal(&svc, REALM, None, &PrincipalOptions::default())
         .expect("addprinc svc");
-    let kt_path = dir.path("http.keytab");
+    let kt_path = dir.path().join("http.keytab");
     admin.ktadd(&svc, REALM, &kt_path, true).expect("ktadd");
 
     let kdc = Kdc::new(KdcConfig::new(REALM), Arc::clone(&store));
@@ -595,7 +579,7 @@ async fn delegation_lists_persist_and_modprinc_edits_them() {
     admin
         .add_principal(&name("svc"), REALM, Some("pw"), &opts)
         .expect("addprinc");
-    let reopened = FileStore::open(&dir.path("principal"), &master()).expect("open");
+    let reopened = FileStore::open(&dir.path().join("principal"), &master()).expect("open");
     let e = reopened
         .lookup(&name("svc"), REALM)
         .await
@@ -653,7 +637,7 @@ fn security_epoch_is_bumped_by_security_relevant_operations_only() {
     use krb5_rs::kdc::kdb::admin::PolicyChange;
     let (dir, store) = setup();
     let admin = Admin::new(&store, keysalts());
-    let keytab = dir.path("e.keytab");
+    let keytab = dir.path().join("e.keytab");
     admin
         .add_policy(PolicyChange::default().into_policy("p"))
         .expect("addpol");
@@ -834,7 +818,7 @@ fn policies_persist_and_follow_mit_kadmin_rules() {
     .contains("Policy: strict"));
 
     // Persisted: a fresh open sees policies and the assignment.
-    let reopened = FileStore::open(&dir.path("principal"), &master()).expect("reopen");
+    let reopened = FileStore::open(&dir.path().join("principal"), &master()).expect("reopen");
     let admin2 = Admin::new(&reopened, keysalts());
     assert_eq!(admin2.get_policy("strict").expect("getpol").pw_max_fail, 3);
     assert_eq!(
