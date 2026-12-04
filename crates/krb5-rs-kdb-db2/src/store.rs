@@ -1,6 +1,7 @@
 //! [`Db2Store`]: krb5-rs's KDB interface over an MIT db2 database
 //! (`plugins/kdb/db2/kdb_db2.c`).
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -408,6 +409,19 @@ impl Db2Store {
         self.inner.ulog.as_ref().map(Ulog::lock).transpose()
     }
 
+    /// The update logging `current` -> `new` will record, built before the
+    /// write so a record the log rejects is not stored unreplicated.
+    fn logged_update(
+        &self,
+        current: &MitEntry,
+        new: &MitEntry,
+    ) -> Result<Option<Update>, StoreError> {
+        match self.inner.ulog {
+            Some(_) => update_from_entry(Some(current), new).map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn log_held(&self, held: Option<&UlogLock<'_>>, mut update: Update) -> Result<(), StoreError> {
         match (self.inner.ulog.as_ref(), held) {
             (Some(ulog), Some(held)) => ulog.add_update_locked(held, &mut update),
@@ -645,6 +659,7 @@ impl Db2Store {
 
     pub fn create_raw(&self, raw: &MitEntry) -> Result<(), StoreError> {
         let (key, _) = encode_entry(raw)?;
+        let update = update_from_entry(None, raw)?;
         let held = self.lock_ulog()?;
         let replaced = {
             let mut g = self.write()?;
@@ -664,7 +679,7 @@ impl Db2Store {
             let name = unparse_name(&raw.principal, &raw.realm);
             self.log_held(held.as_ref(), Update::deletion(name))?;
         }
-        self.log_held(held.as_ref(), update_from_entry(None, raw)?)
+        self.log_held(held.as_ref(), update)
     }
 
     pub fn rename_raw<F>(&self, name: &PrincipalName, realm: &str, f: F) -> Result<(), StoreError>
@@ -676,13 +691,14 @@ impl Db2Store {
         let src_name = unparse_name(name, realm);
         let src = db_key(&src_name);
         let held = self.lock_ulog()?;
-        let (renamed, replaced) = {
+        let (renamed, replaced, update) = {
             let mut g = self.write()?;
             let entry = get_entry(&mut g, &src)?.ok_or_else(|| {
                 StoreError::not_found(format!("Principal {name}@{realm} does not exist"))
             })?;
             let renamed = f(entry, &keys)?;
             let (dest, _) = encode_entry(&renamed)?;
+            let update = update_from_entry(None, &renamed)?;
             let replaced = match get_entry(&mut g, &dest)? {
                 Some(old) if resolves(|k| get_entry(&mut g, k), old.clone())? => {
                     return Err(exists_error(&dest));
@@ -692,7 +708,7 @@ impl Db2Store {
             put_entry(&mut g, &renamed)?;
             delete_entry(&mut g, &src)?;
             g.commit().map_err(|e| io_err("writing principal", e))?;
-            (renamed, replaced)
+            (renamed, replaced, update)
         };
         // Replicas merge an update into the entry they hold, so delete the
         // replaced alias there first.
@@ -700,7 +716,7 @@ impl Db2Store {
             let name = unparse_name(&renamed.principal, &renamed.realm);
             self.log_held(held.as_ref(), Update::deletion(name))?;
         }
-        self.log_held(held.as_ref(), update_from_entry(None, &renamed)?)?;
+        self.log_held(held.as_ref(), update)?;
         self.log_held(held.as_ref(), Update::deletion(src_name))
     }
 
@@ -730,7 +746,7 @@ impl Db2Store {
         self.refresh_master()?;
         let key = db_key(&unparse_name(name, realm));
         let held = self.lock_ulog()?;
-        let (current, raw, record) = {
+        let (update, record) = {
             let mut g = self.write()?;
             let mut raw = get_entry(&mut g, &key)?.ok_or_else(|| {
                 StoreError::not_found(format!("Principal {name}@{realm} does not exist"))
@@ -743,12 +759,13 @@ impl Db2Store {
             record.mod_by = Some(modifier.clone());
             merge_record(&mut raw, &record, &keys, Some(&modifier))?;
             update_tl_data(&mut raw, tl);
+            let update = self.logged_update(&current, &raw)?;
             put_entry(&mut g, &raw)?;
             g.commit().map_err(|e| io_err("writing principal", e))?;
-            (current, raw, record)
+            (update, record)
         };
-        if self.inner.ulog.is_some() {
-            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw)?)?;
+        if let Some(update) = update {
+            self.log_held(held.as_ref(), update)?;
         }
         Ok(record)
     }
@@ -770,7 +787,7 @@ impl Db2Store {
         let keys = self.master_keys().clone();
         let key = db_key(&unparse_name(name, realm));
         let held = self.lock_ulog()?;
-        let (current, raw) = {
+        let update = {
             let mut g = self.write()?;
             let mut raw = get_entry(&mut g, &key)?.ok_or_else(|| {
                 StoreError::not_found(format!("Principal {name}@{realm} does not exist"))
@@ -779,12 +796,13 @@ impl Db2Store {
             if !f(&mut raw, &keys)? {
                 return Ok(false);
             }
+            let update = self.logged_update(&current, &raw)?;
             put_entry(&mut g, &raw)?;
             g.commit().map_err(|e| io_err("writing principal", e))?;
-            (current, raw)
+            update
         };
-        if self.inner.ulog.is_some() {
-            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw)?)?;
+        if let Some(update) = update {
+            self.log_held(held.as_ref(), update)?;
         }
         self.refresh_master()?;
         Ok(true)
@@ -951,9 +969,18 @@ impl Db2Store {
             let files = Db2Files::open(&base, options.hash)
                 .map_err(|e| io_err("opening DB2 database", e))?;
             let mut g = files.write().map_err(|e| io_err("locking database", e))?;
+            // The guard flushes on drop, so build every stored entry and
+            // update before the first write; a failure then changes nothing.
+            // `pending` stands in for entries an earlier record of the dump
+            // would already have written.
+            let mut pending: HashMap<Vec<u8>, MitEntry> = HashMap::new();
+            let mut stored = Vec::with_capacity(entries.len());
             for (i, entry) in entries.iter().enumerate() {
                 let (key, _) = encode_entry(entry)?;
-                let current = get_entry(&mut g, &key)?;
+                let current = match pending.get(&key) {
+                    Some(current) => Some(current.clone()),
+                    None => get_entry(&mut g, &key)?,
+                };
                 if ulog.is_some() && i >= log_from {
                     logged.push(update_from_entry(current.as_ref(), entry)?);
                 }
@@ -963,7 +990,12 @@ impl Db2Store {
                     entry.last_failed = current.last_failed;
                     entry.fail_auth_count = current.fail_auth_count;
                 }
-                put_entry(&mut g, &entry)?;
+                pending.insert(key, entry.clone());
+                stored.push(entry);
+            }
+            drop(pending);
+            for entry in &stored {
+                put_entry(&mut g, entry)?;
             }
             Self::put_policies(&mut g, policies)?;
             if let Some(ulog) = &ulog {

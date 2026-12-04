@@ -901,6 +901,7 @@ impl LmdbStore {
         let mut raw = new_entry(&record, &self.master_keys(), &modifier)?;
         update_tl_data(&mut raw, tl);
         let (_, value) = raw.encode()?;
+        let update = update_from_entry(None, &raw)?;
         let held = self.lock_ulog()?;
         let mut txn = self
             .inner
@@ -962,13 +963,14 @@ impl LmdbStore {
         if replaced {
             self.log_held(held.as_ref(), Update::deletion(key.clone()))?;
         }
-        self.log_held(held.as_ref(), update_from_entry(None, &raw)?)
+        self.log_held(held.as_ref(), update)
     }
 
     /// Store a new raw entry, such as an alias (`kdb_put_entry` of a fresh
     /// `krb5_db_entry`), and log it; `Conflict` if the name is taken.
     pub fn create_raw(&self, raw: &MitEntry) -> Result<(), StoreError> {
         let (key, value) = raw.encode()?;
+        let update = update_from_entry(None, raw)?;
         let held = self.lock_ulog()?;
         let mut txn = self
             .inner
@@ -993,7 +995,7 @@ impl LmdbStore {
             .map_err(|e| backend("writing principal", e))?;
         txn.commit()
             .map_err(|e| backend("committing principal", e))?;
-        self.log_held(held.as_ref(), update_from_entry(None, raw)?)
+        self.log_held(held.as_ref(), update)
     }
 
     /// `krb5_db_def_rename_principal` (`lib/kdb/kdb_default.c:516-551`):
@@ -1024,6 +1026,7 @@ impl LmdbStore {
             .to_vec();
         let renamed = f(MitEntry::decode(&src, &value)?, &keys)?;
         let (dest, value) = renamed.encode()?;
+        let update = update_from_entry(None, &renamed)?;
         let (replaced, taken) = match self
             .inner
             .principal_db
@@ -1074,7 +1077,7 @@ impl LmdbStore {
         if replaced {
             self.log_held(held.as_ref(), Update::deletion(dest.clone()))?;
         }
-        self.log_held(held.as_ref(), update_from_entry(None, &renamed)?)?;
+        self.log_held(held.as_ref(), update)?;
         self.log_held(held.as_ref(), Update::deletion(src))
     }
 
@@ -1144,14 +1147,17 @@ impl LmdbStore {
         merge_record(&mut raw, &record, &self.master_keys(), Some(&modifier))?;
         update_tl_data(&mut raw, tl);
         let (_, value) = raw.encode()?;
+        let update = current
+            .map(|current| update_from_entry(Some(&current), &raw))
+            .transpose()?;
         self.inner
             .principal_db
             .put(&mut txn, &key, &value)
             .map_err(|e| backend("writing updated principal", e))?;
         txn.commit()
             .map_err(|e| backend("committing updated principal", e))?;
-        if let Some(current) = current {
-            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw)?)?;
+        if let Some(update) = update {
+            self.log_held(held.as_ref(), update)?;
         }
         Ok(record)
     }
@@ -1198,14 +1204,18 @@ impl LmdbStore {
             return Ok(false);
         }
         let (_, value) = raw.encode()?;
+        let update = match self.inner.ulog {
+            Some(_) => Some(update_from_entry(Some(&current), &raw)?),
+            None => None,
+        };
         self.inner
             .principal_db
             .put(&mut txn, &key, &value)
             .map_err(|e| backend("writing updated principal", e))?;
         txn.commit()
             .map_err(|e| backend("committing updated principal", e))?;
-        if self.inner.ulog.is_some() {
-            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw)?)?;
+        if let Some(update) = update {
+            self.log_held(held.as_ref(), update)?;
         }
         self.refresh_master()?;
         Ok(true)
