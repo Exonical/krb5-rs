@@ -1,7 +1,8 @@
 //! Master-key list, `KRB5_TL_ACTKVNO` and `KRB5_TL_MKEY_AUX` (MIT
 //! `lib/kdb/kdb5.c:1145-2060`, `lib/kdb/kdb_default.c:396-470`).
 
-use super::{MitEntry, TlData, ACTKVNO, MKEY_AUX};
+use super::tl::{bytes_tl, set_tl};
+use super::{MitEntry, ACTKVNO, MKEY_AUX};
 use crate::kdc::kdb::master::{decrypt_key, encrypt_key};
 use crate::kdc::store::StoreError;
 use crate::types::EncryptionKey;
@@ -10,26 +11,6 @@ const TL_VERSION: u16 = 1;
 
 fn corrupt(msg: impl Into<String>) -> StoreError {
     StoreError::corrupt(msg)
-}
-
-fn tl(entry: &MitEntry, kind: u16) -> Option<&[u8]> {
-    entry
-        .tl_data
-        .iter()
-        .find(|tl| tl.kind == kind)
-        .map(|tl| tl.data.as_slice())
-}
-
-fn put_tl(entry: &mut MitEntry, kind: u16, data: Option<Vec<u8>>) {
-    let at = entry.tl_data.iter().position(|tl| tl.kind == kind);
-    entry.tl_data.retain(|tl| tl.kind != kind);
-    if let Some(data) = data {
-        let tl = TlData { kind, data };
-        match at {
-            Some(at) => entry.tl_data.insert(at.min(entry.tl_data.len()), tl),
-            None => entry.tl_data.push(tl),
-        }
-    }
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
@@ -48,7 +29,7 @@ pub struct ActKvno {
 /// `krb5_dbe_lookup_actkvno` (`kdb5.c:1908-1996`). Without the tl-data the
 /// earliest master key (the last key-data record) is active from time 0.
 pub fn lookup_actkvno(entry: &MitEntry) -> Result<Vec<ActKvno>, StoreError> {
-    let Some(bytes) = tl(entry, ACTKVNO) else {
+    let Some(bytes) = bytes_tl(entry, ACTKVNO) else {
         let kvno = entry
             .key_data
             .last()
@@ -82,7 +63,7 @@ pub fn lookup_actkvno(entry: &MitEntry) -> Result<Vec<ActKvno>, StoreError> {
 /// `krb5_dbe_update_actkvno` (`kdb5.c:1998-2060`).
 pub fn update_actkvno(entry: &mut MitEntry, list: &[ActKvno]) {
     if list.is_empty() {
-        put_tl(entry, ACTKVNO, None);
+        set_tl(entry, ACTKVNO, None);
         return;
     }
     let mut data = TL_VERSION.to_le_bytes().to_vec();
@@ -90,7 +71,7 @@ pub fn update_actkvno(entry: &mut MitEntry, list: &[ActKvno]) {
         data.extend_from_slice(&node.kvno.to_le_bytes());
         data.extend_from_slice(&node.act_time.to_le_bytes());
     }
-    put_tl(entry, ACTKVNO, Some(data));
+    set_tl(entry, ACTKVNO, Some(data));
 }
 
 /// One `krb5_mkey_aux_node`: the latest master key encrypted in master key
@@ -109,7 +90,7 @@ pub struct MkeyAux {
 
 /// `krb5_dbe_lookup_mkey_aux` (`kdb5.c:1741-1821`).
 pub fn lookup_mkey_aux(entry: &MitEntry) -> Result<Vec<MkeyAux>, StoreError> {
-    let Some(bytes) = tl(entry, MKEY_AUX) else {
+    let Some(bytes) = bytes_tl(entry, MKEY_AUX) else {
         return Ok(Vec::new());
     };
     if bytes.len() < 2 {
@@ -150,7 +131,7 @@ pub fn lookup_mkey_aux(entry: &MitEntry) -> Result<Vec<MkeyAux>, StoreError> {
 /// `krb5_dbe_update_mkey_aux` (`kdb5.c:1823-1906`).
 pub fn update_mkey_aux(entry: &mut MitEntry, list: &[MkeyAux]) -> Result<(), StoreError> {
     if list.is_empty() {
-        put_tl(entry, MKEY_AUX, None);
+        set_tl(entry, MKEY_AUX, None);
         return Ok(());
     }
     let mut data = TL_VERSION.to_le_bytes().to_vec();
@@ -163,7 +144,7 @@ pub fn update_mkey_aux(entry: &mut MitEntry, list: &[MkeyAux]) -> Result<(), Sto
         data.extend_from_slice(&len.to_le_bytes());
         data.extend_from_slice(&node.contents);
     }
-    put_tl(entry, MKEY_AUX, Some(data));
+    set_tl(entry, MKEY_AUX, Some(data));
     Ok(())
 }
 
@@ -310,14 +291,14 @@ pub fn add_new_mkey(
         });
     }
     km.key_data = key_data;
-    put_tl(km, super::MKVNO, Some(kvno.to_le_bytes().to_vec()));
+    set_tl(km, super::MKVNO, Some(kvno.to_le_bytes().to_vec()));
     update_mkey_aux(km, &aux)?;
     Ok(kvno)
 }
 
 /// `krb5_dbe_get_mkvno` (`kdb5.c:1669-1737`): `KRB5_TL_MKVNO`, default 1.
 pub fn entry_mkvno(entry: &MitEntry) -> Result<u16, StoreError> {
-    match tl(entry, super::MKVNO) {
+    match bytes_tl(entry, super::MKVNO) {
         None => Ok(1),
         Some(bytes) => {
             let bytes: [u8; 2] = bytes
@@ -430,7 +411,7 @@ pub fn convert_entry(
     for data in &mut entry.key_data {
         rewrap_key_data(data, old, new)?;
     }
-    put_tl(entry, super::MKVNO, Some(new_kvno.to_le_bytes().to_vec()));
+    set_tl(entry, super::MKVNO, Some(new_kvno.to_le_bytes().to_vec()));
     Ok(())
 }
 
@@ -496,12 +477,12 @@ mod tests {
         ];
         update_actkvno(&mut km, &list);
         assert_eq!(
-            tl(&km, ACTKVNO).expect("tl"),
+            bytes_tl(&km, ACTKVNO).expect("tl"),
             [1, 0, 1, 0, 0, 0, 0, 0, 2, 0, 100, 0, 0, 0]
         );
         assert_eq!(lookup_actkvno(&km).expect("parse"), list);
         update_actkvno(&mut km, &[]);
-        assert!(tl(&km, ACTKVNO).is_none());
+        assert!(bytes_tl(&km, ACTKVNO).is_none());
     }
 
     #[test]
@@ -515,7 +496,7 @@ mod tests {
         }];
         update_mkey_aux(&mut km, &aux).expect("encode");
         assert_eq!(
-            tl(&km, MKEY_AUX).expect("tl"),
+            bytes_tl(&km, MKEY_AUX).expect("tl"),
             [1, 0, 1, 0, 2, 0, 18, 0, 5, 0, 9, 9, 9, 9, 9]
         );
         assert_eq!(lookup_mkey_aux(&km).expect("parse"), aux);

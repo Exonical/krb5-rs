@@ -5,12 +5,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::Krb5Error;
 
-use super::{KdcTransport, DEFAULT_TCP_TIMEOUT, MAX_KDC_RESPONSE_SIZE};
+use super::{read_framed, write_framed, KdcTransport, DEFAULT_TCP_TIMEOUT};
 
 /// TCP-only KDC transport with 4-byte big-endian length framing.
 ///
@@ -58,60 +57,22 @@ pub(crate) async fn tcp_send_recv(
 
     stream.set_nodelay(true).map_err(Krb5Error::Transport)?;
 
-    // Build length-prefixed message in one buffer to avoid partial writes
-    let len_u32: u32 = message.len().try_into().map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("KDC request too large: {} bytes", message.len()),
-        )
-    })?;
-    let mut buf = Vec::with_capacity(4 + message.len());
-    buf.extend_from_slice(&len_u32.to_be_bytes());
-    buf.extend_from_slice(message);
-
-    tokio::time::timeout(timeout, stream.write_all(&buf))
+    tokio::time::timeout(timeout, write_framed(&mut stream, message))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP write timed out"))?
         .map_err(Krb5Error::Transport)?;
 
-    tokio::time::timeout(timeout, stream.flush())
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP flush timed out"))?
-        .map_err(Krb5Error::Transport)?;
-
-    // Read 4-byte response length
-    let mut len_buf = [0u8; 4];
-    tokio::time::timeout(timeout, stream.read_exact(&mut len_buf))
+    tokio::time::timeout(timeout, read_framed(&mut stream))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP read timed out"))?
-        .map_err(Krb5Error::Transport)?;
-
-    let resp_len = usize::try_from(u32::from_be_bytes(len_buf)).map_err(|_| {
-        Krb5Error::Transport(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "KDC response length overflows usize",
-        ))
-    })?;
-    if resp_len > MAX_KDC_RESPONSE_SIZE {
-        return Err(Krb5Error::Transport(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("KDC response too large: {resp_len} bytes (max {MAX_KDC_RESPONSE_SIZE})"),
-        )));
-    }
-
-    let mut resp = vec![0u8; resp_len];
-    tokio::time::timeout(timeout, stream.read_exact(&mut resp))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP read body timed out"))?
-        .map_err(Krb5Error::Transport)?;
-
-    Ok(resp)
+        .map_err(Krb5Error::Transport)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use crate::transport::MAX_KDC_RESPONSE_SIZE;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     fn framed_len(len: usize) -> [u8; 4] {

@@ -98,7 +98,9 @@ mod plat {
 
 use super::codec::{KeyData, MitEntry, TlData};
 use super::name::{parse_name, unparse_name};
-use super::tl::{LAST_PWD_CHANGE, MOD_PRINC};
+use super::tl::{
+    get_u32_tl, mod_princ_bytes, mod_principal_data, update_tl_data, LAST_PWD_CHANGE, MOD_PRINC,
+};
 use crate::kdc::store::StoreError;
 
 /// `KDB_VERSION` (`kdb_log.h:24`).
@@ -789,14 +791,6 @@ fn ulog_princ(name: &crate::types::PrincipalName, realm: &str) -> Princ {
     }
 }
 
-fn tl(entry: &MitEntry, kind: u16) -> Option<&[u8]> {
-    entry
-        .tl_data
-        .iter()
-        .find(|t| t.kind == kind)
-        .map(|t| t.data.as_slice())
-}
-
 /// `find_changed_attrs` with `exclude_nra` (`kdb_convert.c:46-151`),
 /// including MIT's realm comparison, which reports `AT_PRINC` whenever the
 /// realms are equal.
@@ -855,8 +849,12 @@ fn signed(v: u32) -> bool {
 
 /// `ulog_conv_2logentry` (`kdb_convert.c:298-546`) plus the principal name
 /// set by `krb5_db_put_principal` (`kdb5.c:980-1011`). `current` is the
-/// stored entry, if any.
-pub fn update_from_entry(current: Option<&MitEntry>, entry: &MitEntry) -> Update {
+/// stored entry, if any. Malformed `KRB5_TL_LAST_PWD_CHANGE` or
+/// `KRB5_TL_MOD_PRINC` data is reported as corruption.
+pub fn update_from_entry(
+    current: Option<&MitEntry>,
+    entry: &MitEntry,
+) -> Result<Update, StoreError> {
     let attrs = match current {
         None => (0..12).collect(),
         Some(cur) => changed_attrs(cur, entry),
@@ -896,19 +894,12 @@ pub fn update_from_entry(current: Option<&MitEntry>, entry: &MitEntry) -> Update
                     .collect(),
             )),
             10 => {
-                let stamp = match tl(entry, LAST_PWD_CHANGE) {
-                    Some(d) if d.len() == 4 => u32::from_le_bytes([d[0], d[1], d[2], d[3]]),
-                    _ => 0,
-                };
+                let stamp = get_u32_tl(entry, LAST_PWD_CHANGE)?.unwrap_or(0);
                 values.push(Value::PwLastChange(stamp));
-                if let Some(d) = tl(entry, MOD_PRINC) {
-                    if d.len() >= 5 && d.last() == Some(&0) {
-                        if let Ok((name, realm)) = parse_name(&d[4..d.len() - 1]) {
-                            values.push(Value::ModPrinc(ulog_princ(&name, &realm)));
-                            values
-                                .push(Value::ModTime(u32::from_le_bytes([d[0], d[1], d[2], d[3]])));
-                        }
-                    }
+                if let Some((mod_time, mod_by)) = mod_principal_data(entry)? {
+                    let (name, realm) = parse_name(&mod_by)?;
+                    values.push(Value::ModPrinc(ulog_princ(&name, &realm)));
+                    values.push(Value::ModTime(mod_time));
                 }
                 let rest: Vec<Tl> = entry
                     .tl_data
@@ -927,11 +918,11 @@ pub fn update_from_entry(current: Option<&MitEntry>, entry: &MitEntry) -> Update
             _ => {}
         }
     }
-    Update {
+    Ok(Update {
         princ_name: unparse_name(&entry.principal, &entry.realm),
         values,
         ..Update::default()
-    }
+    })
 }
 
 /// One open update log shared by every [`Ulog`] handle to it in this
@@ -1045,14 +1036,6 @@ fn princ_name(p: &Princ) -> Result<(crate::types::PrincipalName, String), StoreE
     ))
 }
 
-/// `krb5_db_update_tl_data` (`kdb5.c:2285-2335`): a new type is prepended.
-fn set_tl(entry: &mut MitEntry, kind: u16, data: Vec<u8>) {
-    match entry.tl_data.iter_mut().find(|t| t.kind == kind) {
-        Some(t) => t.data = data,
-        None => entry.tl_data.insert(0, TlData { kind, data }),
-    }
-}
-
 /// `ulog_conv_2dbentry` (`kdb_convert.c:550-760`) on a replica: apply the
 /// attributes of `upd` to the stored entry `current`, or to an empty entry
 /// for an add. Lockout attributes are ignored, as on an `IPROP_REPLICA`.
@@ -1110,21 +1093,35 @@ pub fn entry_from_update(current: Option<MitEntry>, upd: &Update) -> Result<MitE
                     .collect::<Result<_, _>>()?;
             }
             Value::TlData(tls) => {
-                for t in tls {
-                    set_tl(&mut entry, t.kind as u16, t.data.clone());
-                }
+                let tls: Vec<TlData> = tls
+                    .iter()
+                    .map(|t| TlData {
+                        kind: t.kind as u16,
+                        data: t.data.clone(),
+                    })
+                    .collect();
+                update_tl_data(&mut entry, &tls);
             }
-            Value::PwLastChange(v) => set_tl(&mut entry, LAST_PWD_CHANGE, v.to_le_bytes().to_vec()),
+            Value::PwLastChange(v) => update_tl_data(
+                &mut entry,
+                &[TlData {
+                    kind: LAST_PWD_CHANGE,
+                    data: v.to_le_bytes().to_vec(),
+                }],
+            ),
             Value::ModPrinc(p) => mod_princ = Some(princ_name(p)?),
             Value::ModTime(v) => mod_time = *v,
             _ => {}
         }
     }
     if let (Some((name, realm)), true) = (mod_princ, mod_time != 0) {
-        let mut data = mod_time.to_le_bytes().to_vec();
-        data.extend_from_slice(&unparse_name(&name, &realm));
-        data.push(0);
-        set_tl(&mut entry, MOD_PRINC, data);
+        update_tl_data(
+            &mut entry,
+            &[TlData {
+                kind: MOD_PRINC,
+                data: mod_princ_bytes(mod_time, &unparse_name(&name, &realm)),
+            }],
+        );
     }
     Ok(entry)
 }
@@ -1595,7 +1592,7 @@ mod tests {
         } else {
             changed.key_data[0].fields[0].1[0] ^= 1;
         }
-        let update = update_from_entry(Some(&current), &changed);
+        let update = update_from_entry(Some(&current), &changed).expect("update");
         assert!(
             update.values.iter().any(|v| matches!(v, Value::KeyData(_))),
             "{:?}",
@@ -1657,7 +1654,7 @@ mod tests {
     #[test]
     fn replayed_add_reproduces_the_logged_entry() {
         let mut e = mit_entry(b"alice");
-        let upd = update_from_entry(None, &e);
+        let upd = update_from_entry(None, &e).expect("update");
         e.last_success = 5;
         let got = entry_from_update(None, &upd).expect("replay");
         e.last_success = 0;
@@ -1679,13 +1676,30 @@ mod tests {
         new.max_life = 7200;
         new.key_data[0].kvno = 4;
         new.tl_data[0].data = 1_700_000_100u32.to_le_bytes().to_vec();
-        let upd = update_from_entry(Some(&old), &new);
+        let upd = update_from_entry(Some(&old), &new).expect("update");
         assert!(upd
             .values
             .iter()
             .all(|v| !matches!(v, Value::FailAuthCount(_))));
         let got = entry_from_update(Some(old), &upd).expect("replay");
         assert_eq!(got, new);
+    }
+
+    #[test]
+    fn logging_rejects_malformed_pw_change_and_mod_princ_tl_data() {
+        let mut short_stamp = mit_entry(b"dave");
+        short_stamp.tl_data[0].data = vec![1, 2, 3];
+        assert!(update_from_entry(None, &short_stamp).is_err());
+
+        for data in [
+            b"\x01\x02\x03\x04".to_vec(),
+            [&1u32.to_le_bytes()[..], b"admin@EXAMPLE.COM"].concat(),
+            [&1u32.to_le_bytes()[..], b"ad\0min@EXAMPLE.COM\0"].concat(),
+        ] {
+            let mut bad = mit_entry(b"dave");
+            bad.tl_data[1].data = data;
+            assert!(update_from_entry(None, &bad).is_err());
+        }
     }
 
     #[test]

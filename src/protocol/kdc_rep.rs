@@ -5,13 +5,14 @@ use super::credential::{Credential, TicketTimes};
 use crate::crypto::find_etype;
 use crate::types::{
     EncAsRepPart, EncKdcRepPart, EncTgsRepPart, EncryptedData, EncryptionKey, KdcRep, KrbErrorMsg,
+    MessageType, PVNO,
 };
 use crate::Krb5Error;
 
 /// Decode a KRB-ERROR, checking pvno/msg-type (decode_kdc.c).
 pub(crate) fn decode_krb_error(bytes: &[u8]) -> Result<KrbErrorMsg, Krb5Error> {
     let err: KrbErrorMsg = rasn::der::decode(bytes)?;
-    if err.pvno != 5 || err.msg_type != 30 {
+    if err.pvno != PVNO || err.msg_type != MessageType::KrbError as i32 {
         return Err(Krb5Error::ReplyValidation(
             "invalid KRB-ERROR pvno/msg_type",
         ));

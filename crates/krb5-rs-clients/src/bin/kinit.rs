@@ -9,9 +9,11 @@ use krb5_rs::ccache::{
     cache_match, default_cache, new_unique, parse_principal, resolve, unparse_name, AnyCcache,
     CcContext, CcCredential, CcError, Ccache, MemoryCcache,
 };
-use krb5_rs::client::{default_client_keytab_name, vfy::resolve_keytab, KerberosClient};
+use krb5_rs::client::vfy::{newest_keytab_keys, resolve_keytab};
+use krb5_rs::client::{default_client_keytab_name, KerberosClient};
 use krb5_rs::profile::{string_to_deltat, Profile};
 use krb5_rs::protocol::{AsExchange, AsExchangeConfig, Credential, FastMode, InCcache};
+use krb5_rs::types::error_codes::KDC_ERR_PREAUTH_FAILED;
 use krb5_rs::types::{KdcOptions, KerberosFlags, PrincipalName};
 use krb5_rs::Krb5Error;
 use krb5_rs_clients::{
@@ -832,37 +834,24 @@ fn k5_kinit(o: &Opts, k5: &mut K5) -> bool {
                 if o.verbose && o.keytab_name.is_some() {
                     eprintln!("Using keytab: {ktname}");
                 }
-                // lookup_etypes_for_keytab (gic_keytab.c:85-140).
-                let entries: Vec<_> = kt
-                    .entries()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|e| {
-                        e.principal.name_string == k5.me.name_string
-                            && e.realm == k5.realm
-                            && krb5_rs::crypto::find_etype(e.key.keytype).is_ok()
-                    })
-                    .collect();
-                match entries.iter().map(|e| e.kvno).max() {
-                    Some(max) => {
-                        let keys = entries
-                            .into_iter()
-                            .filter(|e| e.kvno == max)
-                            .map(|e| e.key)
-                            .collect();
-                        run_init(AsExchange::with_keys(config, keys))
-                    }
-                    None => {
-                        com_err(
-                            format!(
-                                "Keytab contains no suitable keys for {} while getting initial credentials",
-                                k5.name
-                            ),
-                            "",
-                        );
+                let keys = match newest_keytab_keys(&*kt, &k5.me, &k5.realm) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        com_err(e, &format!("reading keytab {ktname}"));
                         return false;
                     }
+                };
+                if keys.is_empty() {
+                    com_err(
+                        format!(
+                            "Keytab contains no suitable keys for {} while getting initial credentials",
+                            k5.name
+                        ),
+                        "",
+                    );
+                    return false;
                 }
+                run_init(AsExchange::with_keys(config, keys))
             } else {
                 let password = if config.pkinit.is_some()
                     || krb5_rs::types::is_anonymous_name(&k5.me)
@@ -932,7 +921,7 @@ fn k5_kinit(o: &Opts, k5: &mut K5) -> bool {
             let bad_integrity = matches!(e, Krb5Error::DecryptionFailed)
                 || matches!(e, Krb5Error::Mit(c, _) if c == krb5_rs::sam2::AP_ERR_BAD_INTEGRITY);
             let preauth_failed = matches!(e, Krb5Error::PreauthFailed)
-                || matches!(&e, Krb5Error::KdcError(m) if m.error_code == 24);
+                || matches!(&e, Krb5Error::KdcError(m) if m.error_code == KDC_ERR_PREAUTH_FAILED);
             if bad_integrity || (pwprompt && preauth_failed) {
                 eprintln!("{}: Password incorrect while {doing}", progname());
             } else {

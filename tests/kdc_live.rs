@@ -11,8 +11,6 @@
 //! Run with:
 //!   cargo test --all-features --test kdc_live -- --ignored --test-threads=1
 
-use std::io::Write;
-use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -23,15 +21,9 @@ use tokio::net::{TcpListener, UdpSocket};
 
 #[path = "common/mod.rs"]
 mod common;
-use common::kdc::{cp_in, KDC_CONTAINER};
+use common::kdc::{cp_in, exec_in, live_host, KDC_CONTAINER};
 
 const REALM: &str = "RUST.REALM";
-/// Address the container uses to reach the host. On a podman WSL machine
-/// `host.containers.internal` is the VM bridge, so default to the gvproxy
-/// host alias; override with `KDC_LIVE_HOST`.
-fn host() -> String {
-    std::env::var("KDC_LIVE_HOST").unwrap_or_else(|_| "192.168.127.254".into())
-}
 
 const PORT: u16 = 10388;
 const PORT_SMALL_DGRAM: u16 = 10389;
@@ -127,30 +119,6 @@ fn live() -> &'static Live {
     })
 }
 
-/// Run `cmd` in the MIT container; optional stdin. Returns (status, output).
-fn run(cmd: &str, stdin: Option<&str>) -> (i32, String) {
-    let mut child = Command::new(common::kdc::container_cli())
-        .args(["exec", "-i", KDC_CONTAINER, "bash", "-c", cmd])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("podman exec");
-    {
-        let mut pipe = child.stdin.take().expect("stdin");
-        if let Some(s) = stdin {
-            pipe.write_all(s.as_bytes()).expect("write stdin");
-        }
-    }
-    let out = child.wait_with_output().expect("wait");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    (out.status.code().unwrap_or(-1), text)
-}
-
 /// Write a krb5.conf for RUST.REALM into the container and return its
 /// path. `extra` lands in `[libdefaults]`.
 fn krb5_conf(name: &str, port: u16, extra: &str) -> String {
@@ -160,9 +128,9 @@ fn krb5_conf(name: &str, port: u16, extra: &str) -> String {
         "[libdefaults]\n default_realm = {REALM}\n dns_lookup_kdc = false\n \
          dns_lookup_realm = false\n forwardable = true\n {extra}\n[realms]\n {REALM} = {{\n  \
          kdc = {host}:{port}\n }}\n",
-        host = host()
+        host = live_host()
     );
-    let (code, out) = run(&format!("cat > {path}"), Some(&conf));
+    let (code, out) = exec_in(KDC_CONTAINER, &format!("cat > {path}"), Some(&conf));
     assert_eq!(code, 0, "write krb5.conf: {out}");
     path
 }
@@ -172,7 +140,8 @@ fn env(conf: &str, cc: &str) -> String {
 }
 
 fn kinit(env: &str, args: &str, password: &str) -> (i32, String) {
-    run(
+    exec_in(
+        KDC_CONTAINER,
         &format!("{env} kinit {args}"),
         Some(&format!("{password}\n")),
     )
@@ -182,8 +151,9 @@ fn kinit(env: &str, args: &str, password: &str) -> (i32, String) {
 /// the host KDC port.
 fn require_connectivity() {
     live();
-    let (code, out) = run(
-        &format!("timeout 5 bash -c 'echo > /dev/tcp/{}/{PORT}'", host()),
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
+        &format!("timeout 5 bash -c 'echo > /dev/tcp/{}/{PORT}'", live_host()),
         None,
     );
     assert_eq!(
@@ -191,7 +161,7 @@ fn require_connectivity() {
         0,
         "container cannot reach {}:{PORT} over TCP ({out}); \
          a host firewall rule for the test binary may be required",
-        host()
+        live_host()
     );
 }
 
@@ -203,7 +173,7 @@ fn mit_kinit_default_udp_succeeds_and_klist_shows_tgt() {
     let e = env(&conf, "/tmp/cc_a");
     let (code, out) = kinit(&e, "alice@RUST.REALM", ALICE_PASSWORD);
     assert_eq!(code, 0, "kinit: {out}");
-    let (code, klist) = run(&format!("{e} klist"), None);
+    let (code, klist) = exec_in(KDC_CONTAINER, &format!("{e} klist"), None);
     assert_eq!(code, 0, "klist: {klist}");
     assert!(
         klist.contains("krbtgt/RUST.REALM@RUST.REALM"),
@@ -230,11 +200,11 @@ fn mit_kinit_renewable_then_renew_succeeds() {
     let e = env(&conf, "/tmp/cc_c");
     let (code, out) = kinit(&e, "-r 1d alice@RUST.REALM", ALICE_PASSWORD);
     assert_eq!(code, 0, "kinit -r: {out}");
-    let (_, klist) = run(&format!("{e} klist"), None);
+    let (_, klist) = exec_in(KDC_CONTAINER, &format!("{e} klist"), None);
     assert!(klist.contains("renew until"), "klist: {klist}");
-    let (code, out) = run(&format!("{e} kinit -R"), None);
+    let (code, out) = exec_in(KDC_CONTAINER, &format!("{e} kinit -R"), None);
     assert_eq!(code, 0, "kinit -R: {out}");
-    let (code, klist) = run(&format!("{e} klist"), None);
+    let (code, klist) = exec_in(KDC_CONTAINER, &format!("{e} klist"), None);
     assert_eq!(code, 0, "klist: {klist}");
     assert!(klist.contains("krbtgt/RUST.REALM@RUST.REALM"), "{klist}");
 }
@@ -247,7 +217,11 @@ fn mit_kvno_service_ticket_decrypts_with_service_keytab() {
     let e = env(&conf, "/tmp/cc_d");
     let (code, out) = kinit(&e, "alice@RUST.REALM", ALICE_PASSWORD);
     assert_eq!(code, 0, "kinit: {out}");
-    let (code, out) = run(&format!("{e} kvno HTTP/server.rust.realm@RUST.REALM"), None);
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
+        &format!("{e} kvno HTTP/server.rust.realm@RUST.REALM"),
+        None,
+    );
     assert_eq!(code, 0, "kvno: {out}");
     assert!(
         out.contains("HTTP/server.rust.realm@RUST.REALM: kvno = 1"),
@@ -255,7 +229,8 @@ fn mit_kvno_service_ticket_decrypts_with_service_keytab() {
     );
 
     cp_in(&live().keytab_path, SERVICE_KEYTAB_IN_CONTAINER);
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{e} kvno -k {SERVICE_KEYTAB_IN_CONTAINER} HTTP/server.rust.realm@RUST.REALM"),
         None,
     );
@@ -273,7 +248,8 @@ fn mit_kinit_fast_armor_succeeds_with_encrypted_challenge() {
     assert_eq!(code, 0, "armor kinit: {out}");
 
     let e = env(&conf, "/tmp/cc_e");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{e} KRB5_TRACE=/dev/stderr kinit -T /tmp/cc_e_armor alice@RUST.REALM"),
         Some(&format!("{ALICE_PASSWORD}\n")),
     );
@@ -284,7 +260,11 @@ fn mit_kinit_fast_armor_succeeds_with_encrypted_challenge() {
     );
     assert!(out.contains("encrypted_challenge"), "{out}");
 
-    let (code, out) = run(&format!("{e} kvno HTTP/server.rust.realm@RUST.REALM"), None);
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
+        &format!("{e} kvno HTTP/server.rust.realm@RUST.REALM"),
+        None,
+    );
     assert_eq!(code, 0, "kvno from FAST ccache: {out}");
 }
 
@@ -294,7 +274,8 @@ fn mit_trace_of_plain_kinit_shows_fast_negotiation() {
     require_connectivity();
     let conf = krb5_conf("udp", PORT, "");
     let e = env(&conf, "/tmp/cc_h");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{e} KRB5_TRACE=/dev/stderr kinit alice@RUST.REALM"),
         Some(&format!("{ALICE_PASSWORD}\n")),
     );
@@ -310,7 +291,11 @@ fn mit_kinit_and_kvno_over_forced_tcp_succeed() {
     let e = env(&conf, "/tmp/cc_f");
     let (code, out) = kinit(&e, "alice@RUST.REALM", ALICE_PASSWORD);
     assert_eq!(code, 0, "kinit over TCP: {out}");
-    let (code, out) = run(&format!("{e} kvno HTTP/server.rust.realm@RUST.REALM"), None);
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
+        &format!("{e} kvno HTTP/server.rust.realm@RUST.REALM"),
+        None,
+    );
     assert_eq!(code, 0, "kvno over TCP: {out}");
 }
 
@@ -320,7 +305,8 @@ fn mit_kinit_falls_back_to_tcp_when_udp_reply_is_too_big() {
     require_connectivity();
     let conf = krb5_conf("small", PORT_SMALL_DGRAM, "");
     let e = env(&conf, "/tmp/cc_g");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{e} KRB5_TRACE=/dev/stderr kinit alice@RUST.REALM"),
         Some(&format!("{ALICE_PASSWORD}\n")),
     );

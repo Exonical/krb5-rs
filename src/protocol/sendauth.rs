@@ -11,7 +11,7 @@
 use std::fmt;
 use std::io;
 
-use chrono::{Timelike, Utc};
+use chrono::Utc;
 use rasn::types::GeneralString;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -144,21 +144,13 @@ pub fn krb_error(
     code: i32,
     text: &str,
 ) -> Result<Vec<u8>, Krb5Error> {
-    let now = Utc::now();
+    let (stime, susec) = KrbErrorMsg::server_time(Utc::now());
+    let realm = GeneralString::from_bytes(realm.as_bytes()).unwrap_or_default();
     let msg = KrbErrorMsg {
-        pvno: 5,
-        msg_type: 30,
-        ctime: None,
-        cusec: None,
-        stime: now.with_nanosecond(0).unwrap_or(now).fixed_offset(),
-        susec: i32::try_from(now.timestamp_subsec_micros()).unwrap_or(0),
-        error_code: code,
         crealm: client.and_then(|(_, r)| GeneralString::from_bytes(r.as_bytes()).ok()),
         cname: client.map(|(c, _)| c.clone()),
-        realm: GeneralString::from_bytes(realm.as_bytes()).unwrap_or_default(),
-        sname: server.clone(),
         e_text: GeneralString::from_bytes(&nul_terminated(text)).ok(),
-        e_data: None,
+        ..KrbErrorMsg::new(code, realm, server.clone(), stime, susec)
     };
     Ok(rasn::der::encode(&msg)?)
 }

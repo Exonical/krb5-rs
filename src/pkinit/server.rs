@@ -15,14 +15,14 @@ use super::cms::{self, Identity, PkinitError};
 use super::kex::{self, decode_spki, Group, Kdf, KeyPair, DEFAULT_DH_MIN_BITS};
 use super::x509::{Cert, San, TrustStore};
 use crate::types::error_codes::*;
-use crate::types::{is_anonymous_name, EncryptionKey, PrincipalName, ANONYMOUS_REALM};
+use crate::types::{is_anonymous_name, EncryptionKey, PaDataType, PrincipalName, ANONYMOUS_REALM};
 
 /// PA-DATA types and TD (typed data) types used by PKINIT.
 pub const PA_PK_AS_REQ: i32 = 16;
 /// PA-PK-AS-REP.
 pub const PA_PK_AS_REP: i32 = 17;
 /// PA-PKINIT-KX (RFC 6112).
-pub const PA_PKINIT_KX: i32 = 147;
+pub const PA_PKINIT_KX: i32 = PaDataType::PkinitKx as i32;
 /// PA-AS-FRESHNESS (RFC 8070).
 pub const PA_AS_FRESHNESS: i32 = 150;
 /// TD-TRUSTED-CERTIFIERS (pkinit.h:52).
