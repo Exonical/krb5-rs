@@ -2868,8 +2868,8 @@ static LOCAL_ADDR: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
 ));
 
 /// A kadm5 call run in-process, from procedure and XDR arguments to the
-/// XDR results.
-pub(crate) type LocalCall = Box<dyn FnMut(u32, &[u8]) -> Result<Vec<u8>, String>>;
+/// XDR results, or the RPC `accept_stat` that rejected the call.
+pub(crate) type LocalCall = Box<dyn FnMut(u32, &[u8]) -> Result<Vec<u8>, AcceptStat>>;
 
 /// `kadm5_init` in `kadmin.local` (server_init.c): open `realm`'s KDB
 /// with the stashed master key, or the key from `master_password`, and run
@@ -2957,9 +2957,7 @@ pub(crate) fn local_call(
             initial: true,
             from: &LOCAL_ADDR,
         };
-        kadm5
-            .handle(&caller, proc_, args)
-            .map_err(|_| "RPC error".to_string())
+        kadm5.handle(&caller, proc_, args)
     }))
 }
 
