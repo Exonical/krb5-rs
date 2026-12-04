@@ -1,7 +1,7 @@
 //! `kdb5_ldap_util` for `db_library = kldap`: realm, ticket policy and
 //! service password commands. See `kdb/ldap_util.rs`.
 
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, reason = "only ldap_util::main is used")]
 #[path = "krb5-rs-kdb.rs"]
 mod kdb;
 

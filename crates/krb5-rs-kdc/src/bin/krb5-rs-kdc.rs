@@ -165,60 +165,47 @@ enum DaemonStore {
     Test(Arc<TestStore>, Arc<metrics::Metrics>),
 }
 
+impl DaemonStore {
+    fn metrics(&self) -> &metrics::Metrics {
+        match self {
+            DaemonStore::Memory(_, metrics) => metrics,
+            DaemonStore::File(_, metrics) => metrics,
+            #[cfg(feature = "klmdb")]
+            DaemonStore::Lmdb(_, metrics) => metrics,
+            #[cfg(feature = "kdb2")]
+            DaemonStore::Db2(_, metrics) => metrics,
+            #[cfg(feature = "turso")]
+            DaemonStore::Turso(_, metrics) => metrics,
+            #[cfg(feature = "kldap")]
+            DaemonStore::Ldap(_, metrics) => metrics,
+            DaemonStore::Test(_, metrics) => metrics,
+        }
+    }
+}
+
 impl PrincipalStore for DaemonStore {
     async fn lookup(
         &self,
         name: &PrincipalName,
         realm: &str,
     ) -> Result<Option<PrincipalEntry>, StoreError> {
-        match self {
-            DaemonStore::Memory(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
-            DaemonStore::File(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
+        let start = std::time::Instant::now();
+        let result = match self {
+            DaemonStore::Memory(s, _) => s.lookup(name, realm).await,
+            DaemonStore::File(s, _) => s.lookup(name, realm).await,
             #[cfg(feature = "klmdb")]
-            DaemonStore::Lmdb(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
+            DaemonStore::Lmdb(s, _) => s.lookup(name, realm).await,
             #[cfg(feature = "kdb2")]
-            DaemonStore::Db2(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
+            DaemonStore::Db2(s, _) => s.lookup(name, realm).await,
             #[cfg(feature = "turso")]
-            DaemonStore::Turso(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
+            DaemonStore::Turso(s, _) => s.lookup(name, realm).await,
             #[cfg(feature = "kldap")]
-            DaemonStore::Ldap(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
-            DaemonStore::Test(s, metrics) => {
-                let start = std::time::Instant::now();
-                let result = s.lookup(name, realm).await;
-                metrics.observe_principal_lookup(start.elapsed(), result.is_ok());
-                result
-            }
-        }
+            DaemonStore::Ldap(s, _) => s.lookup(name, realm).await,
+            DaemonStore::Test(s, _) => s.lookup(name, realm).await,
+        };
+        self.metrics()
+            .observe_principal_lookup(start.elapsed(), result.is_ok());
+        result
     }
 
     async fn lookup_s4u_x509(
@@ -370,6 +357,35 @@ impl krb5_rs::kdc::ConsistencyGate for RuntimeGate {
     }
 }
 
+/// The `TursoOptions` of a Turso replica, from the `turso_*` keys of the
+/// `[dbmodules]` section and the realm's `master_key_name`.
+#[cfg(feature = "turso")]
+fn turso_options(cfg: &RealmConfig) -> std::io::Result<krb5_rs_kdb_turso::TursoOptions> {
+    fn number<T: std::str::FromStr>(cfg: &RealmConfig, key: &str) -> std::io::Result<Option<T>> {
+        cfg.db_module
+            .get(key)
+            .map(|v| {
+                v.parse()
+                    .map_err(|_| io_err(format!("{key}: not a number")))
+            })
+            .transpose()
+    }
+    let mut options = krb5_rs_kdb_turso::TursoOptions::default();
+    if let Some(n) = number(cfg, "turso_pool_size")? {
+        options.pool_size = n;
+    }
+    options.mvcc_checkpoint_threshold = number(cfg, "turso_checkpoint_threshold")?;
+    if let Some(n) = number(cfg, "turso_max_retries")? {
+        options.max_retries = n;
+    }
+    if let Some(v) = cfg.db_module.get("turso_passive_checkpoint") {
+        options.passive_checkpoint =
+            matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
+    }
+    options.master_key_name = cfg.master_key_name.clone();
+    Ok(options)
+}
+
 /// Serve from a Turso replica (`db_library = krb5-rs-turso`), read-only.
 /// Replication into it is not wired here yet.
 #[cfg(feature = "turso")]
@@ -379,35 +395,13 @@ async fn turso_mode(
     master: krb5_rs::types::EncryptionKey,
     metrics: Arc<metrics::Metrics>,
 ) -> std::io::Result<(DynKdc, Listen, ModeParts)> {
-    use krb5_rs_kdb_turso::{TursoOptions, TursoReplica};
+    use krb5_rs_kdb_turso::TursoReplica;
 
     let path = cfg
         .db_module
         .get("replica_path")
         .ok_or_else(|| io_err("db_library krb5-rs-turso needs replica_path"))?;
-    let number = |key: &str| -> std::io::Result<Option<i64>> {
-        cfg.db_module
-            .get(key)
-            .map(|v| {
-                v.parse()
-                    .map_err(|_| io_err(format!("{key}: not a number")))
-            })
-            .transpose()
-    };
-    let mut options = TursoOptions::default();
-    if let Some(n) = number("turso_pool_size")? {
-        options.pool_size = usize::try_from(n).map_err(|_| io_err("turso_pool_size"))?;
-    }
-    options.mvcc_checkpoint_threshold = number("turso_checkpoint_threshold")?;
-    if let Some(n) = number("turso_max_retries")? {
-        options.max_retries = u32::try_from(n).map_err(|_| io_err("turso_max_retries"))?;
-    }
-    if let Some(v) = cfg.db_module.get("turso_passive_checkpoint") {
-        options.passive_checkpoint =
-            matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
-    }
-    options.master_key_name = cfg.master_key_name.clone();
-    let replica = TursoReplica::open(path, options, master)
+    let replica = TursoReplica::open(path, turso_options(&cfg)?, master)
         .await
         .map_err(io_err)?;
     let (udp, tcp, unix) = if cli.listen.is_empty() {
@@ -713,37 +707,14 @@ async fn cockroach_mode(
         FreshnessGate, RebuildPolicy, ReplicationConfig, ReplicationEngine, StrictGate,
     };
     use krb5_rs_kdb_cockroach::{CockroachConfig, CockroachLockoutReporter, CockroachStore};
-    use krb5_rs_kdb_turso::{TursoOptions, TursoReplica};
+    use krb5_rs_kdb_turso::TursoReplica;
 
     let authority_config = CockroachConfig::from_db_module(&cfg.db_module).map_err(io_err)?;
     let replica_path = cfg
         .db_module
         .get("replica_path")
         .ok_or_else(|| io_err("db_library krb5-rs-cockroach needs replica_path"))?;
-    let mut turso_options = TursoOptions::default();
-    if let Some(v) = cfg.db_module.get("turso_pool_size") {
-        turso_options.pool_size = v
-            .parse()
-            .map_err(|_| io_err("turso_pool_size: not a number"))?;
-    }
-    if let Some(v) = cfg.db_module.get("turso_checkpoint_threshold") {
-        turso_options.mvcc_checkpoint_threshold = Some(
-            v.parse()
-                .map_err(|_| io_err("turso_checkpoint_threshold: not a number"))?,
-        );
-    }
-    if let Some(v) = cfg.db_module.get("turso_passive_checkpoint") {
-        turso_options.passive_checkpoint =
-            matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
-    }
-    if let Some(v) = cfg.db_module.get("turso_max_retries") {
-        turso_options.max_retries = v
-            .parse()
-            .map_err(|_| io_err("turso_max_retries: not a number"))?;
-    }
-
-    turso_options.master_key_name = cfg.master_key_name.clone();
-    let replica = TursoReplica::open(replica_path, turso_options, master.clone())
+    let replica = TursoReplica::open(replica_path, turso_options(&cfg)?, master.clone())
         .await
         .map_err(io_err)?;
     let authority = CockroachStore::open_named(
@@ -1579,5 +1550,49 @@ mod tests {
     fn invalid_metrics_profile_address_is_an_error() {
         assert!(metrics_listen(None, Some("not-an-address")).is_err());
         assert_eq!(metrics_listen(None, None).expect("not configured"), None);
+    }
+
+    #[cfg(feature = "turso")]
+    fn realm_config(text: &str) -> super::RealmConfig {
+        let kdc = super::Profile::parse(text).expect("kdc.conf");
+        super::RealmConfig::from_profiles(&kdc, None, "R").expect("config")
+    }
+
+    #[cfg(feature = "turso")]
+    #[test]
+    fn turso_options_read_the_dbmodules_keys_and_master_key_name() {
+        let options = super::turso_options(&realm_config(
+            "[realms]\n R = {\n  master_key_name = K/OTHER\n }\n[dbmodules]\n R = {\n  \
+             turso_pool_size = 4\n  turso_checkpoint_threshold = -1\n  \
+             turso_max_retries = 3\n  turso_passive_checkpoint = Yes\n }\n",
+        ))
+        .expect("options");
+        assert_eq!(options.pool_size, 4);
+        assert_eq!(options.mvcc_checkpoint_threshold, Some(-1));
+        assert_eq!(options.max_retries, 3);
+        assert!(options.passive_checkpoint);
+        assert_eq!(options.master_key_name, "K/OTHER");
+
+        let defaults =
+            super::turso_options(&realm_config("[realms]\n R = {\n }\n")).expect("defaults");
+        assert_eq!(defaults.pool_size, 8);
+        assert_eq!(defaults.mvcc_checkpoint_threshold, None);
+        assert_eq!(defaults.master_key_name, "K/M");
+    }
+
+    #[cfg(feature = "turso")]
+    #[test]
+    fn invalid_turso_numbers_name_the_key() {
+        for (key, value) in [
+            ("turso_pool_size", "-1"),
+            ("turso_checkpoint_threshold", "x"),
+            ("turso_max_retries", "4294967296"),
+        ] {
+            let cfg = realm_config(&format!(
+                "[realms]\n R = {{\n }}\n[dbmodules]\n R = {{\n  {key} = {value}\n }}\n"
+            ));
+            let err = super::turso_options(&cfg).expect_err(key);
+            assert_eq!(err.to_string(), format!("{key}: not a number"));
+        }
     }
 }

@@ -20,6 +20,10 @@ use krb5_rs::types::{EncryptionKey, PrincipalName};
 use krb5_rs::Krb5Error;
 use rasn::types::GeneralString;
 
+#[path = "common/mod.rs"]
+mod common;
+use common::krb_error::kdc_code_of;
+
 const SREALM: &str = "S.REALM";
 const UREALM: &str = "U.REALM";
 const PASSWORD: &str = "s4u-password";
@@ -284,13 +288,6 @@ impl World {
     }
 }
 
-fn kdc_code(r: &Result<Credential, Krb5Error>) -> i32 {
-    match r {
-        Err(Krb5Error::KdcError(m)) => m.error_code,
-        other => panic!("expected KDC error, got {other:?}"),
-    }
-}
-
 #[tokio::test]
 async fn s4u2self_for_a_foreign_user_gets_the_user_realm_tgt_and_follows_the_referral() {
     let w = world(true, false);
@@ -351,7 +348,7 @@ async fn s4u2self_without_an_enterprise_alias_is_unknown_in_the_user_realm() {
             TgsOptions::default(),
         ))
         .await;
-    assert_eq!(kdc_code(&r), 7);
+    assert_eq!(kdc_code_of(&r), 7);
     assert_eq!(realms, [SREALM, UREALM]);
 }
 
@@ -404,7 +401,7 @@ async fn s4u2proxy_into_a_target_without_rbcd_entry_is_refused() {
             TgsOptions::default(),
         ))
         .await;
-    assert_eq!(kdc_code(&r), 13);
+    assert_eq!(kdc_code_of(&r), 13);
     assert_eq!(realms, [SREALM, SREALM, UREALM, UREALM]);
 }
 
@@ -781,7 +778,7 @@ mod client_layer {
         let r = client
             .get_credentials_for_user(&mut cc, GcOptions::empty(), &alice, Some(b"other"))
             .await;
-        assert_eq!(kdc_code(&r), 75, "{r:?}");
+        assert_eq!(kdc_code_of(&r), 75, "{r:?}");
     }
 
     #[tokio::test]
@@ -792,7 +789,7 @@ mod client_layer {
         let r = client
             .get_credentials_for_user(&mut cc, GcOptions::empty(), &no_name(), Some(b"nobody"))
             .await;
-        assert_eq!(kdc_code(&r), 6, "{r:?}");
+        assert_eq!(kdc_code_of(&r), 6, "{r:?}");
     }
 
     #[tokio::test]
@@ -803,7 +800,7 @@ mod client_layer {
         let r = client
             .get_credentials_for_user(&mut cc, GcOptions::empty(), &no_name(), Some(b"other"))
             .await;
-        assert_eq!(kdc_code(&r), 60, "{r:?}");
+        assert_eq!(kdc_code_of(&r), 60, "{r:?}");
     }
 
     // t_s4u.py "cross-realm S4U2Self using X509 certificate".
@@ -886,7 +883,7 @@ mod client_layer {
         let r = client
             .get_credentials(&mut cc, GcOptions::USER_USER, &req)
             .await;
-        assert_eq!(kdc_code(&r), 26, "{r:?}");
+        assert_eq!(kdc_code_of(&r), 26, "{r:?}");
     }
 
     /// A ccache whose lookups fail with KRB5_CC_FORMAT.
