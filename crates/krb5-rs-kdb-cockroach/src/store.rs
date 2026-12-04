@@ -400,6 +400,21 @@ async fn delete_auth_state(tx: &Tx, realm: &str, key: &str) -> Result<(), TxErro
     Ok(())
 }
 
+/// Soft-delete `key`'s active replicated lockout and log the lift, if any.
+async fn lift_lockout(tx: &Tx, realm: &str, key: &str) -> Result<(), TxError> {
+    let lifted = tx
+        .execute(
+            "UPDATE lockouts SET deleted = true \
+             WHERE realm = $1 AND name = $2 AND deleted = false",
+            &[&realm, &key],
+        )
+        .await?;
+    if lifted > 0 {
+        log(tx, "lockout", realm, key, "delete").await?;
+    }
+    Ok(())
+}
+
 async fn insert_principal(tx: &Tx, sp: &StoredPrincipal) -> Result<(), TxError> {
     let key = encode_principal_key(&sp.name)?;
     let exists = tx
@@ -1491,16 +1506,7 @@ impl AdminStore for CockroachStore {
                     write_principal(&tx, &sp, false).await?;
                     if unlocked {
                         // An administrative unlock lifts the replicated lockout.
-                        let lifted = tx
-                            .execute(
-                                "UPDATE lockouts SET deleted = true \
-                                 WHERE realm = $1 AND name = $2 AND deleted = false",
-                                &[&realm_s, key_ref],
-                            )
-                            .await?;
-                        if lifted > 0 {
-                            log(&tx, "lockout", &realm_s, key_ref, "delete").await?;
-                        }
+                        lift_lockout(&tx, &realm_s, key_ref).await?;
                         // MIT zeroes `fail_auth_count` (svr_principal.c:677).
                         tx.execute(
                             "UPDATE auth_state SET fail_count = 0 WHERE realm = $1 AND name = $2",
@@ -1545,16 +1551,7 @@ impl AdminStore for CockroachStore {
                     .await?;
                     delete_auth_state(&tx, &realm, key).await?;
                     log(&tx, "principal", &realm, key, "delete").await?;
-                    let lifted = tx
-                        .execute(
-                            "UPDATE lockouts SET deleted = true \
-                             WHERE realm = $1 AND name = $2 AND deleted = false",
-                            &[&realm, key],
-                        )
-                        .await?;
-                    if lifted > 0 {
-                        log(&tx, "lockout", &realm, key, "delete").await?;
-                    }
+                    lift_lockout(&tx, &realm, key).await?;
                     Ok(true)
                 })
             })
