@@ -2,10 +2,7 @@
 
 use rasn::prelude::*;
 
-use super::{AuthorizationDataElement, Checksum, PrincipalName};
-
-/// `KRB5_AUTHDATA_IF_RELEVANT`.
-const AD_IF_RELEVANT: i32 = 1;
+use super::{AuthorizationDataElement, Checksum, PrincipalName, AD_IF_RELEVANT};
 /// `KRB5_AUTHDATA_CAMMAC`.
 pub const AD_CAMMAC: i32 = 96;
 /// `KRB5_AUTHDATA_AUTH_INDICATOR`.

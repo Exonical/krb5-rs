@@ -35,8 +35,7 @@ pub const PAC_REQUESTER_SID: u32 = 18;
 /// Full KDC checksum (`KRB5_PAC_FULL_CHECKSUM`).
 pub const PAC_FULL_CHECKSUM: u32 = 19;
 
-/// AD-IF-RELEVANT.
-pub const AD_IF_RELEVANT: i32 = 1;
+pub use crate::types::AD_IF_RELEVANT;
 /// AD-WIN2K-PAC.
 pub const AD_WIN2K_PAC: i32 = 128;
 
