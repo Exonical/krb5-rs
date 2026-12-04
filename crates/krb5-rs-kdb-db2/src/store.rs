@@ -664,7 +664,7 @@ impl Db2Store {
             let name = unparse_name(&raw.principal, &raw.realm);
             self.log_held(held.as_ref(), Update::deletion(name))?;
         }
-        self.log_held(held.as_ref(), update_from_entry(None, raw))
+        self.log_held(held.as_ref(), update_from_entry(None, raw)?)
     }
 
     pub fn rename_raw<F>(&self, name: &PrincipalName, realm: &str, f: F) -> Result<(), StoreError>
@@ -700,7 +700,7 @@ impl Db2Store {
             let name = unparse_name(&renamed.principal, &renamed.realm);
             self.log_held(held.as_ref(), Update::deletion(name))?;
         }
-        self.log_held(held.as_ref(), update_from_entry(None, &renamed))?;
+        self.log_held(held.as_ref(), update_from_entry(None, &renamed)?)?;
         self.log_held(held.as_ref(), Update::deletion(src_name))
     }
 
@@ -748,7 +748,7 @@ impl Db2Store {
             (current, raw, record)
         };
         if self.inner.ulog.is_some() {
-            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw))?;
+            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw)?)?;
         }
         Ok(record)
     }
@@ -784,7 +784,7 @@ impl Db2Store {
             (current, raw)
         };
         if self.inner.ulog.is_some() {
-            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw))?;
+            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw)?)?;
         }
         self.refresh_master()?;
         Ok(true)
@@ -955,7 +955,7 @@ impl Db2Store {
                 let (key, _) = encode_entry(entry)?;
                 let current = get_entry(&mut g, &key)?;
                 if ulog.is_some() && i >= log_from {
-                    logged.push(update_from_entry(current.as_ref(), entry));
+                    logged.push(update_from_entry(current.as_ref(), entry)?);
                 }
                 let mut entry = entry.clone();
                 if let (true, Some(current)) = (merge_nra, current.as_ref()) {

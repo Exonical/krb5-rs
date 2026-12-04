@@ -962,7 +962,7 @@ impl LmdbStore {
         if replaced {
             self.log_held(held.as_ref(), Update::deletion(key.clone()))?;
         }
-        self.log_held(held.as_ref(), update_from_entry(None, &raw))
+        self.log_held(held.as_ref(), update_from_entry(None, &raw)?)
     }
 
     /// Store a new raw entry, such as an alias (`kdb_put_entry` of a fresh
@@ -993,7 +993,7 @@ impl LmdbStore {
             .map_err(|e| backend("writing principal", e))?;
         txn.commit()
             .map_err(|e| backend("committing principal", e))?;
-        self.log_held(held.as_ref(), update_from_entry(None, raw))
+        self.log_held(held.as_ref(), update_from_entry(None, raw)?)
     }
 
     /// `krb5_db_def_rename_principal` (`lib/kdb/kdb_default.c:516-551`):
@@ -1074,7 +1074,7 @@ impl LmdbStore {
         if replaced {
             self.log_held(held.as_ref(), Update::deletion(dest.clone()))?;
         }
-        self.log_held(held.as_ref(), update_from_entry(None, &renamed))?;
+        self.log_held(held.as_ref(), update_from_entry(None, &renamed)?)?;
         self.log_held(held.as_ref(), Update::deletion(src))
     }
 
@@ -1151,7 +1151,7 @@ impl LmdbStore {
         txn.commit()
             .map_err(|e| backend("committing updated principal", e))?;
         if let Some(current) = current {
-            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw))?;
+            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw)?)?;
         }
         Ok(record)
     }
@@ -1205,7 +1205,7 @@ impl LmdbStore {
         txn.commit()
             .map_err(|e| backend("committing updated principal", e))?;
         if self.inner.ulog.is_some() {
-            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw))?;
+            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw)?)?;
         }
         self.refresh_master()?;
         Ok(true)
@@ -1525,7 +1525,7 @@ impl LmdbStore {
                     .map_err(|e| backend("reading principal", e))?
                     .map(|v| MitEntry::decode(&key, v))
                     .transpose()?;
-                logged.push(update_from_entry(current.as_ref(), entry));
+                logged.push(update_from_entry(current.as_ref(), entry)?);
             }
             principal_db
                 .put(&mut txn, &key, &value)
