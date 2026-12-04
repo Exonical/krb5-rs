@@ -110,5 +110,7 @@ pub mod error_codes {
     pub const KDC_ERR_PUBLIC_KEY_ENCRYPTION_NOT_SUPPORTED: i32 = 81;
     pub const KDC_ERR_WRONG_REALM: i32 = 68;
     pub const KRB_AP_ERR_USER_TO_USER_REQUIRED: i32 = 69;
+    pub const KDC_ERR_PREAUTH_EXPIRED: i32 = 90;
+    pub const KDC_ERR_MORE_PREAUTH_DATA_REQUIRED: i32 = 91;
     pub const KDC_ERR_UNKNOWN_CRITICAL_FAST_OPTION: i32 = 93;
 }

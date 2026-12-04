@@ -12,6 +12,7 @@ use krb5_rs::ccache::{
 use krb5_rs::client::{default_client_keytab_name, vfy::resolve_keytab, KerberosClient};
 use krb5_rs::profile::{string_to_deltat, Profile};
 use krb5_rs::protocol::{AsExchange, AsExchangeConfig, Credential, FastMode, InCcache};
+use krb5_rs::types::error_codes::KDC_ERR_PREAUTH_FAILED;
 use krb5_rs::types::{KdcOptions, KerberosFlags, PrincipalName};
 use krb5_rs::Krb5Error;
 use krb5_rs_clients::{
@@ -932,7 +933,7 @@ fn k5_kinit(o: &Opts, k5: &mut K5) -> bool {
             let bad_integrity = matches!(e, Krb5Error::DecryptionFailed)
                 || matches!(e, Krb5Error::Mit(c, _) if c == krb5_rs::sam2::AP_ERR_BAD_INTEGRITY);
             let preauth_failed = matches!(e, Krb5Error::PreauthFailed)
-                || matches!(&e, Krb5Error::KdcError(m) if m.error_code == 24);
+                || matches!(&e, Krb5Error::KdcError(m) if m.error_code == KDC_ERR_PREAUTH_FAILED);
             if bad_integrity || (pwprompt && preauth_failed) {
                 eprintln!("{}: Password incorrect while {doing}", progname());
             } else {
