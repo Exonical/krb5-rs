@@ -26,10 +26,6 @@ use crate::types::{
     PA_PAC_OPTIONS_RBCD, S4U_OPTS_USE_REPLY_KEY_USAGE,
 };
 
-/// `KRB5_PADATA_FOR_USER`.
-pub(crate) const PA_FOR_USER: i32 = 129;
-/// `KRB5_PADATA_S4U_X509_USER`.
-pub(crate) const PA_S4U_X509_USER: i32 = 130;
 /// `KRB5_KEYUSAGE_APP_DATA_CKSUM`.
 const KEYUSAGE_APP_DATA_CKSUM: i32 = 17;
 /// `KRB5_KEYUSAGE_PA_S4U_X509_USER_REQUEST`.
@@ -234,7 +230,7 @@ impl<S: PrincipalStore> Kdc<S> {
         let padata = req.padata.as_deref();
         let find = |t: i32| padata.into_iter().flatten().find(|p| p.padata_type == t);
         let (mut user, user_realm, nonce, options, cksum_type, x509, cert_bytes);
-        if let Some(pa) = find(PA_S4U_X509_USER) {
+        if let Some(pa) = find(PaDataType::S4uX509User as i32) {
             let raw = pa.padata_value.as_ref();
             let x: PaS4uX509User = rasn::der::decode(raw)
                 .map_err(|e| KdcError::generic_from("DECODE_PA_S4U_X509_USER", e))?;
@@ -262,7 +258,7 @@ impl<S: PrincipalStore> Kdc<S> {
             options = x.user_id.options.as_ref().map_or(0, bits_to_u32);
             cksum_type = x.cksum.cksumtype;
             x509 = true;
-        } else if let Some(pa) = find(PA_FOR_USER) {
+        } else if let Some(pa) = find(PaDataType::ForUser as i32) {
             let f: PaForUser = rasn::der::decode(pa.padata_value.as_ref())
                 .map_err(|e| KdcError::generic_from("DECODE_PA_FOR_USER", e))?;
             verify_for_user(session, &f)?;
@@ -449,7 +445,7 @@ impl<S: PrincipalStore> Kdc<S> {
             },
         };
         Ok(PaData {
-            padata_type: PA_S4U_X509_USER,
+            padata_type: PaDataType::S4uX509User as i32,
             padata_value: rasn::der::encode(&pa)
                 .map_err(|e| KdcError::generic_from(status, e))?
                 .into(),

@@ -34,9 +34,6 @@ use crate::types::{
 /// `KRB5_NT_X500_PRINCIPAL`.
 const NT_X500_PRINCIPAL: i32 = 6;
 
-/// `KRB5_PADATA_PKINIT_KX`.
-const PA_PKINIT_KX: i32 = 147;
-
 /// MIT `get_key_exp` (do_as_req.c:83-91).
 fn key_expiration(entry: &PrincipalEntry) -> Option<i64> {
     let exp = entry.expiration.as_ref().map(ts).filter(|&t| t != 0);
@@ -174,7 +171,7 @@ impl<S: PrincipalStore> Kdc<S> {
             .padata
             .iter()
             .flatten()
-            .find(|p| p.padata_type == super::s4u::PA_S4U_X509_USER)
+            .find(|p| p.padata_type == PaDataType::S4uX509User as i32)
             .map(|p| p.padata_value.as_ref())
             .filter(|c| !c.is_empty() && cname.name_type == NT_X500_PRINCIPAL);
         let found = match cert {
@@ -909,7 +906,7 @@ fn pkinit_kx_padata(
         cipher: OctetString::from(cipher),
     };
     Ok(PaData {
-        padata_type: PA_PKINIT_KX,
+        padata_type: PaDataType::PkinitKx as i32,
         padata_value: OctetString::from(rasn::der::encode(&enc)?),
     })
 }

@@ -293,6 +293,9 @@ fn test_pa_data_type_conversion() {
     assert_eq!(PaDataType::try_from(2), Ok(PaDataType::EncTimestamp));
     assert_eq!(PaDataType::try_from(19), Ok(PaDataType::EtypeInfo2));
     assert_eq!(PaDataType::try_from(128), Ok(PaDataType::PaPacRequest));
+    assert_eq!(PaDataType::try_from(129), Ok(PaDataType::ForUser));
+    assert_eq!(PaDataType::try_from(130), Ok(PaDataType::S4uX509User));
+    assert_eq!(PaDataType::try_from(147), Ok(PaDataType::PkinitKx));
     assert_eq!(PaDataType::try_from(999), Err(999));
 }
 

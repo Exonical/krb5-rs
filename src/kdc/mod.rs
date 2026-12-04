@@ -97,7 +97,8 @@ use crate::crypto::find_etype;
 use crate::crypto::util::generate_random;
 use crate::types::error_codes::*;
 use crate::types::{
-    ApReq, AsRep, AsReq, EncryptionKey, KdcOptions, KdcReq, PrincipalName, TgsRep, TgsReq, Ticket,
+    ApReq, AsRep, AsReq, EncryptionKey, KdcOptions, KdcReq, PaDataType, PrincipalName, TgsRep,
+    TgsReq, Ticket,
 };
 
 #[cfg(feature = "tokio")]
@@ -663,7 +664,7 @@ impl<S: PrincipalStore> Kdc<S> {
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .find(|p| p.padata_type == 1)
+            .find(|p| p.padata_type == PaDataType::TgsReq as i32)
             .and_then(|p| rasn::der::decode::<ApReq>(p.padata_value.as_ref()).ok())
             .map(|ap| tkt_id(&ap.ticket));
         let opts = req.req_body.kdc_options;
@@ -673,11 +674,10 @@ impl<S: PrincipalStore> Kdc<S> {
             .as_ref()
             .and_then(|t| t.first())
             .map(tkt_id);
-        // PA-FOR-USER and PA-S4U-X509-USER.
-        if padata
-            .iter()
-            .any(|p| p.padata_type == 129 || p.padata_type == 130)
-        {
+        if padata.iter().any(|p| {
+            p.padata_type == PaDataType::ForUser as i32
+                || p.padata_type == PaDataType::S4uX509User as i32
+        }) {
             for m in &self.audit {
                 m.s4u2self(success, &st);
             }
