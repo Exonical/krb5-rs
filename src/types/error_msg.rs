@@ -3,6 +3,7 @@
 use rasn::prelude::*;
 
 use super::basic::PrincipalName;
+use super::enums::MessageType;
 use super::primitives::*;
 
 /// KRB-ERROR (APPLICATION 30) — RFC 4120 §5.9.1.
@@ -35,6 +36,58 @@ pub struct KrbErrorMsg {
     pub e_text: Option<GeneralString>,
     #[rasn(tag(explicit(context, 12)))]
     pub e_data: Option<OctetString>,
+}
+
+/// The error code of `reply` when it is a DER-encoded KRB-ERROR whose
+/// `msg-type` is [`MessageType::KrbError`]; `None` for any other message.
+pub fn krb_error_code(reply: &[u8]) -> Option<i32> {
+    let err = rasn::der::decode::<KrbErrorMsg>(reply).ok()?;
+    (err.msg_type == MessageType::KrbError as i32).then_some(err.error_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_error(msg_type: i32, error_code: i32) -> Vec<u8> {
+        let now = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(0).expect("utc"));
+        let err = KrbErrorMsg {
+            pvno: 5,
+            msg_type,
+            ctime: None,
+            cusec: None,
+            stime: now,
+            susec: 0,
+            error_code,
+            crealm: None,
+            cname: None,
+            realm: GeneralString::from_bytes(b"TEST.REALM").expect("realm"),
+            sname: PrincipalName::new_srv_inst("krbtgt", "TEST.REALM"),
+            e_text: None,
+            e_data: None,
+        };
+        rasn::der::encode(&err).expect("encode KRB-ERROR")
+    }
+
+    #[test]
+    fn krb_error_code_returns_code_of_krb_error() {
+        let reply = encode_error(30, error_codes::KRB_ERR_RESPONSE_TOO_BIG);
+        assert_eq!(
+            krb_error_code(&reply),
+            Some(error_codes::KRB_ERR_RESPONSE_TOO_BIG)
+        );
+    }
+
+    #[test]
+    fn krb_error_code_rejects_wrong_msg_type() {
+        assert_eq!(krb_error_code(&encode_error(11, 52)), None);
+    }
+
+    #[test]
+    fn krb_error_code_rejects_non_error_bytes() {
+        assert_eq!(krb_error_code(&[]), None);
+        assert_eq!(krb_error_code(&[0x6b, 0x00]), None);
+    }
 }
 
 /// Standard KDC error codes (RFC 4120 §7.5.9).

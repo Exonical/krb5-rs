@@ -11,8 +11,7 @@ use crate::locate::{DnsResolver, Locator, ServerEntry, Transport};
 use crate::profile::Profile;
 use crate::transport::sendto::{self, SendtoConfig};
 use crate::transport::KdcTransport;
-use crate::types::error_codes;
-use crate::types::KrbErrorMsg;
+use crate::types::{error_codes, krb_error_code};
 use crate::Krb5Error;
 
 struct Inner {
@@ -210,10 +209,8 @@ impl KdcTransport for LocatedTransport {
         // get_in_tkt.c:566-580 / get_creds.c:1210-1235: a KRB-ERROR 52
         // (KRB_ERR_RESPONSE_TOO_BIG) over UDP is retried once with UDP
         // disabled.
-        if let Ok(err) = rasn::der::decode::<KrbErrorMsg>(&reply) {
-            if err.msg_type == 30 && err.error_code == error_codes::KRB_ERR_RESPONSE_TOO_BIG {
-                return self.exchange(realm, message, true).await;
-            }
+        if krb_error_code(&reply) == Some(error_codes::KRB_ERR_RESPONSE_TOO_BIG) {
+            return self.exchange(realm, message, true).await;
         }
         Ok(reply)
     }
