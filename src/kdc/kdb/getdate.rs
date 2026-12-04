@@ -2,8 +2,9 @@
 //! behind `kdb5_util use_mkey` and kadmin's date options: `2030-01-15
 //! 10:30`, `jan 15, 2030 10pm est`, `next monday`, `2 weeks ago`, `never`.
 //! Ported faithfully, including its quirks (`next` means the second, `12am`
-//! is noon, leap years before the target year use the target year's
-//! century rule).
+//! is noon), except that the days-since-1970 sum applies the Gregorian
+//! century rule to each year rather than to the target year, so dates in
+//! 2100-2106 are correct.
 
 /// The `struct tm` fields `get_date` reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -559,6 +560,10 @@ fn to_seconds(h: i64, m: i64, s: i64, mer: Mer) -> Option<i64> {
 
 type Local<'a> = &'a dyn Fn(i64) -> Option<Tm>;
 
+fn is_leap(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
 /// `Convert`.
 #[expect(clippy::too_many_arguments, reason = "mirrors MIT's Convert")]
 fn convert(
@@ -575,10 +580,9 @@ fn convert(
     if year < 1900 {
         year += 1900;
     }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let days = [
         31,
-        if leap { 29 } else { 28 },
+        if is_leap(year) { 29 } else { 28 },
         31,
         30,
         31,
@@ -599,7 +603,7 @@ fn convert(
     }
     let mut julian = day - 1 + days[..month].iter().sum::<i64>();
     for i in 1970..year {
-        julian += 365 + i64::from(i % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+        julian += 365 + i64::from(is_leap(i));
     }
     julian *= 24 * 60 * 60;
     julian += timezone * 60;
@@ -769,6 +773,17 @@ mod tests {
         assert_eq!(utc("10am"), Some(at(2026, 10, 24, 10, 0, 0)));
         assert_eq!(utc("12am"), Some(at(2026, 10, 24, 12, 0, 0)), "MIT quirk");
         assert_eq!(utc("never"), Some(0));
+    }
+
+    #[test]
+    fn dates_past_2100_use_the_gregorian_century_rule() {
+        assert_eq!(utc("2099-12-31"), Some(at(2099, 12, 31, 0, 0, 0)));
+        assert_eq!(utc("2100-01-01"), Some(at(2100, 1, 1, 0, 0, 0)));
+        assert_eq!(utc("2100-03-01"), Some(at(2100, 3, 1, 0, 0, 0)));
+        assert_eq!(utc("2101-01-01"), Some(at(2101, 1, 1, 0, 0, 0)));
+        assert_eq!(utc("2106-02-07"), Some(at(2106, 2, 7, 0, 0, 0)));
+        assert_eq!(utc("2/29/2100"), None);
+        assert_eq!(utc("2/29/2096"), Some(at(2096, 2, 29, 0, 0, 0)));
     }
 
     #[test]
