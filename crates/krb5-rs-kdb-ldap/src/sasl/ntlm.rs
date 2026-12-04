@@ -22,14 +22,12 @@ fn to_unicode(s: &[u8]) -> Vec<u8> {
 
 /// `E` (ntlm.c:356-373): `data` encrypted under each 7-byte piece of `key`.
 fn des_e(key: &[u8], data: &[u8; 8]) -> Vec<u8> {
-    use des::cipher::{BlockEncrypt, KeyInit};
+    use des::cipher::{BlockCipherEncrypt, KeyInit};
     key.chunks(7)
         .flat_map(|k| {
             let des = des::Des::new_from_slice(&super::slidebits(k)).expect("8-byte DES key");
             let mut b = *data;
-            des.encrypt_block(des::cipher::generic_array::GenericArray::from_mut_slice(
-                &mut b,
-            ));
+            des.encrypt_block((&mut b).into());
             b
         })
         .collect()

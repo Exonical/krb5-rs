@@ -335,16 +335,16 @@ fn serve(socket: &UdpSocket) {
         let Ok(query) = Message::from_vec(&buf[..n]) else {
             continue;
         };
-        let mut reply = Message::new();
-        reply
-            .set_id(query.id())
-            .set_message_type(MessageType::Response)
-            .set_op_code(query.op_code())
-            .set_recursion_desired(query.recursion_desired())
-            .set_recursion_available(true)
-            .set_authoritative(true);
+        let mut reply = Message::new(
+            query.metadata.id,
+            MessageType::Response,
+            query.metadata.op_code,
+        );
+        reply.metadata.recursion_desired = query.metadata.recursion_desired;
+        reply.metadata.recursion_available = true;
+        reply.metadata.authoritative = true;
         let mut found = false;
-        if let Some(q) = query.queries().first() {
+        if let Some(q) = query.queries.first() {
             reply.add_query(q.clone());
             let mut owner = q.name().to_ascii().to_ascii_lowercase();
             while let Some((_, target)) = cnames.iter().find(|(from, _)| *from == owner) {
@@ -373,11 +373,11 @@ fn serve(socket: &UdpSocket) {
                 }
             }
         }
-        reply.set_response_code(if found {
+        reply.metadata.response_code = if found {
             ResponseCode::NoError
         } else {
             ResponseCode::NXDomain
-        });
+        };
         if let Ok(bytes) = reply.to_vec() {
             let _ = socket.send_to(&bytes, peer);
         }

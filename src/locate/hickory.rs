@@ -7,6 +7,7 @@
 
 use std::sync::Mutex;
 
+use hickory_resolver::proto::rr::RData;
 use hickory_resolver::Resolver;
 
 use super::dns::{DnsResolver, SrvRecord, UriRecord};
@@ -18,7 +19,7 @@ pub struct HickoryResolver {
     /// resolver and its lookups must live on the same executor.
     /// Always `Some` until `drop`.
     rt: Option<tokio::runtime::Runtime>,
-    inner: Mutex<Option<Resolver<hickory_resolver::name_server::TokioConnectionProvider>>>,
+    inner: Mutex<Option<Resolver<hickory_resolver::net::runtime::TokioRuntimeProvider>>>,
 }
 
 /// Dropping a runtime inside another runtime's async context panics, so
@@ -68,11 +69,14 @@ impl HickoryResolver {
 
     fn with_resolver<R>(
         &self,
-        f: impl FnOnce(&Resolver<hickory_resolver::name_server::TokioConnectionProvider>) -> R,
+        f: impl FnOnce(&Resolver<hickory_resolver::net::runtime::TokioRuntimeProvider>) -> R,
     ) -> Result<R, ()> {
         let mut guard = self.inner.lock().map_err(|_| ())?;
         if guard.is_none() {
-            let r = Resolver::builder_tokio().map_err(|_| ())?.build();
+            let r = Resolver::builder_tokio()
+                .map_err(|_| ())?
+                .build()
+                .map_err(|_| ())?;
             *guard = Some(r);
         }
         match guard.as_ref() {
@@ -94,12 +98,16 @@ impl DnsResolver for HickoryResolver {
             self.block_on(async {
                 match r.srv_lookup(name).await {
                     Ok(lookup) => Ok(lookup
+                        .answers()
                         .iter()
-                        .map(|s| SrvRecord {
-                            priority: s.priority(),
-                            weight: s.weight(),
-                            port: s.port(),
-                            target: s.target().to_utf8(),
+                        .filter_map(|r| match &r.data {
+                            RData::SRV(s) => Some(SrvRecord {
+                                priority: s.priority,
+                                weight: s.weight,
+                                port: s.port,
+                                target: s.target.to_utf8(),
+                            }),
+                            _ => None,
                         })
                         .collect()),
                     Err(_) => Err(()),
@@ -119,8 +127,12 @@ impl DnsResolver for HickoryResolver {
             self.block_on(async {
                 match r.txt_lookup(name).await {
                     Ok(lookup) => Ok(lookup
+                        .answers()
                         .iter()
-                        .filter_map(|t| t.txt_data().first())
+                        .filter_map(|r| match &r.data {
+                            RData::TXT(t) => t.txt_data.first(),
+                            _ => None,
+                        })
                         .map(|d| String::from_utf8_lossy(d).into_owned())
                         .collect()),
                     Err(_) => Err(()),

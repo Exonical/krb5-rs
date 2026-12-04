@@ -9,7 +9,7 @@
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey as RsaPrivateKey;
 
 use super::asn1;
 use super::cms::Identity;

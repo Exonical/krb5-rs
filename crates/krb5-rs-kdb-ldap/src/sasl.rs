@@ -746,8 +746,8 @@ enum BlockKey {
 
 impl BlockKey {
     fn enc(&self, b: &mut [u8]) {
-        use des::cipher::BlockEncrypt;
-        let b = des::cipher::generic_array::GenericArray::from_mut_slice(b);
+        use des::cipher::BlockCipherEncrypt;
+        let b = <&mut des::cipher::Block<des::Des>>::try_from(b).expect("8-byte block");
         match self {
             BlockKey::Des(k) => k.encrypt_block(b),
             BlockKey::Ede2(k) => k.encrypt_block(b),
@@ -755,8 +755,8 @@ impl BlockKey {
     }
 
     fn dec(&self, b: &mut [u8]) {
-        use des::cipher::BlockDecrypt;
-        let b = des::cipher::generic_array::GenericArray::from_mut_slice(b);
+        use des::cipher::BlockCipherDecrypt;
+        let b = <&mut des::cipher::Block<des::Des>>::try_from(b).expect("8-byte block");
         match self {
             BlockKey::Des(k) => k.decrypt_block(b),
             BlockKey::Ede2(k) => k.decrypt_block(b),
@@ -809,10 +809,7 @@ impl Cbc {
 }
 
 enum DigestCipher {
-    Rc4(
-        Box<rc4::Rc4<rc4::consts::U16>>,
-        Box<rc4::Rc4<rc4::consts::U16>>,
-    ),
+    Rc4(Box<rc4::Rc4>, Box<rc4::Rc4>),
     Block(Box<Cbc>, Box<Cbc>),
 }
 
@@ -821,8 +818,8 @@ impl DigestCipher {
         use rc4::KeyInit as _;
         match c {
             Cipher::Rc4 | Cipher::Rc4_40 | Cipher::Rc4_56 => DigestCipher::Rc4(
-                Box::new(rc4::Rc4::new(kcc.into())),
-                Box::new(rc4::Rc4::new(kcs.into())),
+                Box::new(rc4::Rc4::new_from_slice(kcc).expect("16-byte RC4 key")),
+                Box::new(rc4::Rc4::new_from_slice(kcs).expect("16-byte RC4 key")),
             ),
             _ => DigestCipher::Block(Box::new(Cbc::new(c, kcc)), Box::new(Cbc::new(c, kcs))),
         }

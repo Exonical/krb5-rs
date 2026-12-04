@@ -73,7 +73,7 @@ spec:
       terminationGracePeriodSeconds: 60
       containers:
         - name: cockroach
-          image: docker.io/cockroachdb/cockroach:v26.3.2@sha256:84f0c929fdd4284b40a0c4afb1f284573fb281abc0323f8329e4e5f1650a3e00
+          image: docker.io/cockroachdb/cockroach:v26.4.1@sha256:13331054ac7b815bcf7d4396e3416d3ef53522be308b5c4a8155079f35fe58a1
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-c"]
           args:
