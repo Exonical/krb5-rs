@@ -5,8 +5,6 @@
 //! docker-compose.test.yml up -d kdc`). Run with:
 //!   cargo test --all-features --test kdc_database_live -- --ignored --test-threads=1
 
-use std::io::Write;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use krb5_rs::kdc::kdb::admin::{Admin, AttrChange, PrincipalOptions};
@@ -18,41 +16,12 @@ use tokio::net::{TcpListener, UdpSocket};
 
 #[path = "common/mod.rs"]
 mod common;
-use common::kdc::{cp_out, KDC_CONTAINER};
+use common::kdc::{cp_out, exec_in, live_host, KDC_CONTAINER};
 
 const MIT_STASH: &str = "/etc/krb5kdc/stash";
 const REALM: &str = "DBLIVE.REALM";
 const PORT: u16 = 10390;
 const PASSWORD: &str = "db-live-password";
-
-fn host() -> String {
-    std::env::var("KDC_LIVE_HOST").unwrap_or_else(|_| "192.168.127.254".into())
-}
-
-fn run(cmd: &str, stdin: Option<&str>) -> (i32, String) {
-    let mut child = Command::new(common::kdc::container_cli())
-        .args(["exec", "-i", KDC_CONTAINER, "bash", "-c", cmd])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("podman exec");
-    {
-        let mut pipe = child.stdin.take().expect("stdin");
-        if let Some(s) = stdin {
-            pipe.write_all(s.as_bytes()).expect("write stdin");
-        }
-    }
-    let out = child.wait_with_output().expect("wait");
-    (
-        out.status.code().unwrap_or(-1),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    )
-}
 
 #[test]
 #[ignore = "requires podman + MIT client container"]
@@ -143,25 +112,27 @@ fn mit_kinit_succeeds_against_kdc_backed_by_file_store_from_kdc_conf() {
     let krb5 = format!(
         "[libdefaults]\n default_realm = {REALM}\n dns_lookup_kdc = false\n \
          dns_lookup_realm = false\n[realms]\n {REALM} = {{\n  kdc = {}:{PORT}\n }}\n",
-        host()
+        live_host()
     );
-    let (code, out) = run(&format!("cat > {conf}"), Some(&krb5));
+    let (code, out) = exec_in(KDC_CONTAINER, &format!("cat > {conf}"), Some(&krb5));
     assert_eq!(code, 0, "write krb5.conf: {out}");
 
     let env = format!("KRB5_CONFIG={conf} KRB5CCNAME=/tmp/cc_dblive");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{env} kinit alice@{REALM}"),
         Some(&format!("{PASSWORD}\n")),
     );
     assert_eq!(code, 0, "kinit: {out}");
-    let (code, klist) = run(&format!("{env} klist"), None);
+    let (code, klist) = exec_in(KDC_CONTAINER, &format!("{env} klist"), None);
     assert_eq!(code, 0, "klist: {klist}");
     assert!(
         klist.contains(&format!("krbtgt/{REALM}@{REALM}")),
         "{klist}"
     );
 
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{env} kinit alice@{REALM}"),
         Some("wrong-password\n"),
     );

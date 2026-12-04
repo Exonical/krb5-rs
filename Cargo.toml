@@ -47,6 +47,8 @@ chrono = "0.4.38"
 
 # Error handling
 thiserror = "2.0"
+# Diagnostics the KDC can't put on the wire (internal error causes).
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # OTP principal configuration (the `otp` string attribute is JSON, MIT
 # plugins/preauth/otp/otp_state.c).
 serde_json = "1"

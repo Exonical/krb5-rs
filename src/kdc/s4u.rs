@@ -26,18 +26,12 @@ use crate::types::{
     PA_PAC_OPTIONS_RBCD, S4U_OPTS_USE_REPLY_KEY_USAGE,
 };
 
-/// `KRB5_PADATA_FOR_USER`.
-pub(crate) const PA_FOR_USER: i32 = 129;
-/// `KRB5_PADATA_S4U_X509_USER`.
-pub(crate) const PA_S4U_X509_USER: i32 = 130;
 /// `KRB5_KEYUSAGE_APP_DATA_CKSUM`.
 const KEYUSAGE_APP_DATA_CKSUM: i32 = 17;
 /// `KRB5_KEYUSAGE_PA_S4U_X509_USER_REQUEST`.
 pub(crate) const KEYUSAGE_S4U_REQUEST: i32 = 26;
 /// `KRB5_KEYUSAGE_PA_S4U_X509_USER_REPLY`.
 pub(crate) const KEYUSAGE_S4U_REPLY: i32 = 27;
-/// `CKSUMTYPE_HMAC_MD5_ARCFOUR`.
-pub(crate) const CKSUMTYPE_HMAC_MD5: i32 = -138;
 
 fn text(g: &rasn::types::GeneralString) -> String {
     String::from_utf8_lossy(g.as_bytes()).to_string()
@@ -80,7 +74,7 @@ pub(super) struct EvidenceTicket {
 }
 
 fn raw_checksum(cksum_type: i32, key: &EncryptionKey, usage: i32, data: &[u8]) -> Option<Vec<u8>> {
-    if cksum_type == CKSUMTYPE_HMAC_MD5 {
+    if cksum_type == CksumType::HmacMd5 as i32 {
         return hmac_md5_checksum(key.key_bytes(), usage, data)
             .ok()
             .map(|c| c.to_vec());
@@ -169,7 +163,7 @@ fn verify_s4u_x509_user(
     if verify_raw(&pa.cksum, key, KEYUSAGE_S4U_REQUEST, scratch) {
         return Ok(());
     }
-    let re = rasn::der::encode(&pa.user_id).map_err(|_| KdcError::generic(STATUS))?;
+    let re = rasn::der::encode(&pa.user_id).map_err(|e| KdcError::generic_from(STATUS, e))?;
     if verify_raw(&pa.cksum, key, KEYUSAGE_S4U_REQUEST, &re) {
         Ok(())
     } else {
@@ -184,7 +178,7 @@ fn pac_options_bits(padata: Option<&[PaData]>) -> Result<u32, KdcError> {
         return Ok(0);
     };
     let opts: PaPacOptions = rasn::der::decode(pa.padata_value.as_ref())
-        .map_err(|_| KdcError::generic("DECODE_PA_PAC_OPTIONS"))?;
+        .map_err(|e| KdcError::generic_from("DECODE_PA_PAC_OPTIONS", e))?;
     let mut bits = 0u32;
     for (i, b) in opts.flags.iter().by_vals().take(32).enumerate() {
         if b {
@@ -236,10 +230,10 @@ impl<S: PrincipalStore> Kdc<S> {
         let padata = req.padata.as_deref();
         let find = |t: i32| padata.into_iter().flatten().find(|p| p.padata_type == t);
         let (mut user, user_realm, nonce, options, cksum_type, x509, cert_bytes);
-        if let Some(pa) = find(PA_S4U_X509_USER) {
+        if let Some(pa) = find(PaDataType::S4uX509User as i32) {
             let raw = pa.padata_value.as_ref();
-            let x: PaS4uX509User =
-                rasn::der::decode(raw).map_err(|_| KdcError::generic("DECODE_PA_S4U_X509_USER"))?;
+            let x: PaS4uX509User = rasn::der::decode(raw)
+                .map_err(|e| KdcError::generic_from("DECODE_PA_S4U_X509_USER", e))?;
             verify_s4u_x509_user(subkey.unwrap_or(session), raw, req.req_body.nonce, &x)?;
             cert_bytes = x
                 .user_id
@@ -264,9 +258,9 @@ impl<S: PrincipalStore> Kdc<S> {
             options = x.user_id.options.as_ref().map_or(0, bits_to_u32);
             cksum_type = x.cksum.cksumtype;
             x509 = true;
-        } else if let Some(pa) = find(PA_FOR_USER) {
+        } else if let Some(pa) = find(PaDataType::ForUser as i32) {
             let f: PaForUser = rasn::der::decode(pa.padata_value.as_ref())
-                .map_err(|_| KdcError::generic("DECODE_PA_FOR_USER"))?;
+                .map_err(|e| KdcError::generic_from("DECODE_PA_FOR_USER", e))?;
             verify_for_user(session, &f)?;
             user = f.user_name;
             user_realm = text(&f.user_realm);
@@ -435,7 +429,7 @@ impl<S: PrincipalStore> Kdc<S> {
             options: (options != 0)
                 .then(|| rasn::types::BitString::from_slice(&options.to_be_bytes())),
         };
-        let der = rasn::der::encode(&user_id).map_err(|_| KdcError::generic(status))?;
+        let der = rasn::der::encode(&user_id).map_err(|e| KdcError::generic_from(status, e))?;
         let usage = if options != 0 {
             KEYUSAGE_S4U_REPLY
         } else {
@@ -451,9 +445,9 @@ impl<S: PrincipalStore> Kdc<S> {
             },
         };
         Ok(PaData {
-            padata_type: PA_S4U_X509_USER,
+            padata_type: PaDataType::S4uX509User as i32,
             padata_value: rasn::der::encode(&pa)
-                .map_err(|_| KdcError::generic(status))?
+                .map_err(|e| KdcError::generic_from(status, e))?
                 .into(),
         })
     }
@@ -499,9 +493,9 @@ impl<S: PrincipalStore> Kdc<S> {
             && ticket.sname.name_string[1].as_bytes() == ticket.realm.as_bytes();
         let etype = (!local_tgs).then_some(ticket.enc_part.etype);
         let kvno = match ticket.enc_part.kvno {
-            Some(k) if k != 0 => {
-                KvnoSel::Exact(u32::try_from(k).map_err(|_| KdcError::generic("2ND_TKT_SERVER"))?)
-            }
+            Some(k) if k != 0 => KvnoSel::Exact(
+                u32::try_from(k).map_err(|e| KdcError::generic_from("2ND_TKT_SERVER", e))?,
+            ),
             _ => KvnoSel::Any,
         };
         let key = server
@@ -785,7 +779,7 @@ mod tests {
             user_name: user.clone(),
             user_realm: gs("R"),
             cksum: Checksum {
-                cksumtype: CKSUMTYPE_HMAC_MD5,
+                cksumtype: CksumType::HmacMd5 as i32,
                 checksum: sum.to_vec().into(),
             },
             auth_package: gs("Kerberos"),

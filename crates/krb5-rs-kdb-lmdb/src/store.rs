@@ -156,38 +156,48 @@ fn map_size(options: &LmdbOptions) -> Result<usize, StoreError> {
         .ok_or_else(|| StoreError::backend("mapsize is too large"))
 }
 
-fn open_main_env(path: &Path, options: &LmdbOptions) -> Result<MainEnv, StoreError> {
+fn env_builder(options: &LmdbOptions, max_dbs: u32) -> Result<EnvOpenOptions, StoreError> {
     let mut builder = EnvOpenOptions::new();
-    builder.max_dbs(2);
+    builder.max_dbs(max_dbs);
     if options.mapsize_mb != 0 {
         builder.map_size(map_size(options)?);
     }
     if options.max_readers != 0 {
         builder.max_readers(options.max_readers);
     }
+    Ok(builder)
+}
+
+fn open_main_env(path: &Path, options: &LmdbOptions) -> Result<MainEnv, StoreError> {
+    let mut builder = env_builder(options, 2)?;
     let mut flags = EnvFlags::NO_SUB_DIR;
     if options.nosync {
         flags |= EnvFlags::NO_SYNC;
     }
+    // SAFETY: NO_SUB_DIR only changes the file layout. NO_SYNC is set only
+    // when the operator configures `nosync`, as in MIT klmdb; it can lose the
+    // most recent commits on a system crash but keeps LMDB's locking intact.
     unsafe {
         builder.flags(flags);
     }
     let builder = builder.read_txn_without_tls();
+    // SAFETY: the file is only modified through LMDB, which coordinates
+    // processes via its lock file (NO_LOCK is never set), and heed refuses a
+    // second open of the same path in this process with `EnvAlreadyOpened`.
     unsafe { builder.open(path) }.map_err(|e| backend("opening principal environment", e))
 }
 
 fn open_lockout_env(path: &Path, options: &LmdbOptions) -> Result<LockoutEnv, StoreError> {
-    let mut builder = EnvOpenOptions::new();
-    builder.max_dbs(1);
-    if options.mapsize_mb != 0 {
-        builder.map_size(map_size(options)?);
-    }
-    if options.max_readers != 0 {
-        builder.max_readers(options.max_readers);
-    }
+    let mut builder = env_builder(options, 1)?;
+    // SAFETY: NO_SUB_DIR only changes the file layout. NO_SYNC matches MIT
+    // klmdb's lockout environment: a system crash may lose recent lockout
+    // counters, which is acceptable, and LMDB's locking stays intact.
     unsafe {
         builder.flags(EnvFlags::NO_SUB_DIR | EnvFlags::NO_SYNC);
     }
+    // SAFETY: the file is only modified through LMDB, which coordinates
+    // processes via its lock file (NO_LOCK is never set), and heed refuses a
+    // second open of the same path in this process with `EnvAlreadyOpened`.
     unsafe { builder.open(path) }.map_err(|e| backend("opening lockout environment", e))
 }
 
@@ -901,6 +911,7 @@ impl LmdbStore {
         let mut raw = new_entry(&record, &self.master_keys(), &modifier)?;
         update_tl_data(&mut raw, tl);
         let (_, value) = raw.encode()?;
+        let update = update_from_entry(None, &raw)?;
         let held = self.lock_ulog()?;
         let mut txn = self
             .inner
@@ -962,13 +973,14 @@ impl LmdbStore {
         if replaced {
             self.log_held(held.as_ref(), Update::deletion(key.clone()))?;
         }
-        self.log_held(held.as_ref(), update_from_entry(None, &raw))
+        self.log_held(held.as_ref(), update)
     }
 
     /// Store a new raw entry, such as an alias (`kdb_put_entry` of a fresh
     /// `krb5_db_entry`), and log it; `Conflict` if the name is taken.
     pub fn create_raw(&self, raw: &MitEntry) -> Result<(), StoreError> {
         let (key, value) = raw.encode()?;
+        let update = update_from_entry(None, raw)?;
         let held = self.lock_ulog()?;
         let mut txn = self
             .inner
@@ -993,7 +1005,7 @@ impl LmdbStore {
             .map_err(|e| backend("writing principal", e))?;
         txn.commit()
             .map_err(|e| backend("committing principal", e))?;
-        self.log_held(held.as_ref(), update_from_entry(None, raw))
+        self.log_held(held.as_ref(), update)
     }
 
     /// `krb5_db_def_rename_principal` (`lib/kdb/kdb_default.c:516-551`):
@@ -1024,6 +1036,7 @@ impl LmdbStore {
             .to_vec();
         let renamed = f(MitEntry::decode(&src, &value)?, &keys)?;
         let (dest, value) = renamed.encode()?;
+        let update = update_from_entry(None, &renamed)?;
         let (replaced, taken) = match self
             .inner
             .principal_db
@@ -1074,7 +1087,7 @@ impl LmdbStore {
         if replaced {
             self.log_held(held.as_ref(), Update::deletion(dest.clone()))?;
         }
-        self.log_held(held.as_ref(), update_from_entry(None, &renamed))?;
+        self.log_held(held.as_ref(), update)?;
         self.log_held(held.as_ref(), Update::deletion(src))
     }
 
@@ -1144,14 +1157,17 @@ impl LmdbStore {
         merge_record(&mut raw, &record, &self.master_keys(), Some(&modifier))?;
         update_tl_data(&mut raw, tl);
         let (_, value) = raw.encode()?;
+        let update = current
+            .map(|current| update_from_entry(Some(&current), &raw))
+            .transpose()?;
         self.inner
             .principal_db
             .put(&mut txn, &key, &value)
             .map_err(|e| backend("writing updated principal", e))?;
         txn.commit()
             .map_err(|e| backend("committing updated principal", e))?;
-        if let Some(current) = current {
-            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw))?;
+        if let Some(update) = update {
+            self.log_held(held.as_ref(), update)?;
         }
         Ok(record)
     }
@@ -1198,14 +1214,18 @@ impl LmdbStore {
             return Ok(false);
         }
         let (_, value) = raw.encode()?;
+        let update = match self.inner.ulog {
+            Some(_) => Some(update_from_entry(Some(&current), &raw)?),
+            None => None,
+        };
         self.inner
             .principal_db
             .put(&mut txn, &key, &value)
             .map_err(|e| backend("writing updated principal", e))?;
         txn.commit()
             .map_err(|e| backend("committing updated principal", e))?;
-        if self.inner.ulog.is_some() {
-            self.log_held(held.as_ref(), update_from_entry(Some(&current), &raw))?;
+        if let Some(update) = update {
+            self.log_held(held.as_ref(), update)?;
         }
         self.refresh_master()?;
         Ok(true)
@@ -1525,7 +1545,7 @@ impl LmdbStore {
                     .map_err(|e| backend("reading principal", e))?
                     .map(|v| MitEntry::decode(&key, v))
                     .transpose()?;
-                logged.push(update_from_entry(current.as_ref(), entry));
+                logged.push(update_from_entry(current.as_ref(), entry)?);
             }
             principal_db
                 .put(&mut txn, &key, &value)
@@ -1658,8 +1678,7 @@ fn publish_environments(
             &appended(database_name, suffix),
         )?;
     }
-    sync_parent(&main_path(database_name));
-    Ok(())
+    sync_parent(&main_path(database_name))
 }
 
 fn conversion_lock(database_name: &Path) -> Result<ConvertLock, StoreError> {
@@ -1700,7 +1719,7 @@ fn move_legacy_to_backup(database_name: &Path) -> Result<(), StoreError> {
             backup.display()
         ))
     })?;
-    sync_parent(&backup);
+    sync_parent(&backup)?;
     eprintln!(
         "converted legacy krb5-rs database {} to MIT klmdb; backup: {}",
         database_name.display(),
@@ -1728,16 +1747,21 @@ fn finish_legacy_backup(database_name: &Path) -> Result<(), StoreError> {
 }
 
 #[cfg(unix)]
-fn sync_parent(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
+fn sync_parent(path: &Path) -> Result<(), StoreError> {
+    let parent = match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => return Ok(()),
+    };
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| StoreError::backend(format!("syncing directory {}: {e}", parent.display())))
 }
 
 #[cfg(not(unix))]
-fn sync_parent(_path: &Path) {}
+fn sync_parent(_path: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
 
 fn rename_env_file(from: &Path, to: &Path) -> Result<(), StoreError> {
     if !from.exists() {
@@ -2540,6 +2564,18 @@ mod tests {
                 .expect("write during reads");
         }
         reader.await.expect("reader task");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_parent_reports_directory_errors() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        sync_parent(&directory.path().join("principal.mdb")).expect("existing directory");
+        sync_parent(Path::new("principal.mdb")).expect("bare file name syncs the cwd");
+        let error = sync_parent(&directory.path().join("missing").join("principal.mdb"))
+            .expect_err("missing directory");
+        assert_eq!(error.kind(), StoreErrorKind::Backend);
+        assert!(error.to_string().contains("syncing directory"), "{error}");
     }
 
     #[test]

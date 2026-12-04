@@ -10,9 +10,7 @@
 //! Requires podman + the compose container. Run with:
 //!   cargo test --all-features --test kdc_pkinit_live -- --ignored --test-threads=1
 
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
 use krb5_rs::kdc::{serve_tcp, serve_udp, Kdc, KdcConfig, MemoryStore, PrincipalAttributes};
@@ -29,7 +27,7 @@ use tokio::net::{TcpListener, UdpSocket};
 
 #[path = "common/mod.rs"]
 mod common;
-use common::kdc::{container_cli, kdc_host, kdc_send_to, KDC_CONTAINER};
+use common::kdc::{exec_in, kdc_host, kdc_send_to, live_host, KDC_CONTAINER};
 
 const PKI_REALM: &str = "PKI.REALM";
 const PORT: u16 = 10395;
@@ -41,10 +39,6 @@ const CONF: &str = "/tmp/pkinit-krb5.conf";
 
 fn pki_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/kdc/pki")
-}
-
-fn host() -> String {
-    std::env::var("KDC_LIVE_HOST").unwrap_or_else(|_| "192.168.127.254".into())
 }
 
 fn name(n: &str) -> PrincipalName {
@@ -148,31 +142,6 @@ fn serve() {
     });
 }
 
-fn run(cmd: &str, stdin: Option<&str>) -> (i32, String) {
-    let mut child = Command::new(container_cli())
-        .args(["exec", "-i", KDC_CONTAINER, "bash", "-c", cmd])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("container exec");
-    {
-        let mut pipe = child.stdin.take().expect("stdin");
-        if let Some(s) = stdin {
-            pipe.write_all(s.as_bytes()).expect("write stdin");
-        }
-    }
-    let out = child.wait_with_output().expect("wait");
-    (
-        out.status.code().unwrap_or(-1),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    )
-}
-
 /// Write the MIT client krb5.conf for PKI.REALM served by us on `port`.
 fn mit_conf(port: u16, anchors: &str, realm_extra: &str) -> String {
     serve();
@@ -180,19 +149,20 @@ fn mit_conf(port: u16, anchors: &str, realm_extra: &str) -> String {
         "[libdefaults]\n default_realm = {PKI_REALM}\n dns_lookup_kdc = false\n \
          dns_lookup_realm = false\n[realms]\n {PKI_REALM} = {{\n  kdc = {}:{port}\n  \
          pkinit_anchors = FILE:/pki/{anchors}.pem\n{realm_extra}\n }}\n",
-        host()
+        live_host()
     );
-    let (code, out) = run(&format!("cat > {CONF}"), Some(&conf));
+    let (code, out) = exec_in(KDC_CONTAINER, &format!("cat > {CONF}"), Some(&conf));
     assert_eq!(code, 0, "write krb5.conf: {out}");
-    let (code, out) = run(
-        &format!("timeout 5 bash -c 'echo > /dev/tcp/{}/{port}'", host()),
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
+        &format!("timeout 5 bash -c 'echo > /dev/tcp/{}/{port}'", live_host()),
         None,
     );
     assert_eq!(
         code,
         0,
         "container cannot reach {}:{port} ({out}); a host firewall rule may be required",
-        host()
+        live_host()
     );
     format!("KRB5_CONFIG={CONF}")
 }
@@ -209,7 +179,8 @@ fn kinit_pkinit(
     user: &str,
     armor: &str,
 ) -> (i32, String) {
-    run(
+    exec_in(
+        KDC_CONTAINER,
         &format!(
             "{env} KRB5CCNAME={cc} KRB5_TRACE=/dev/stderr kinit {armor} {} {user}@{PKI_REALM} \
              < /dev/null",
@@ -223,7 +194,7 @@ fn kinit_pkinit(
 
 fn assert_pkinit_login(out: &str, cc: &str, env: &str) {
     assert!(out.contains("PKINIT client verified DH reply"), "{out}");
-    let (_, klist) = run(&format!("{env} KRB5CCNAME={cc} klist"), None);
+    let (_, klist) = exec_in(KDC_CONTAINER, &format!("{env} KRB5CCNAME={cc} klist"), None);
     assert!(
         klist.contains(&format!("krbtgt/{PKI_REALM}@{PKI_REALM}")),
         "{klist}"
@@ -268,7 +239,8 @@ fn mit_kinit_ec_certificate_with_ecdh_logs_in_to_our_kdc() {
 #[ignore = "requires podman + MIT client container"]
 fn mit_kinit_fast_armored_pkinit_logs_in_to_our_kdc() {
     let env = mit_conf(PORT, "ca", "");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!("{env} KRB5CCNAME=/tmp/cc_pk_armor kinit armoruser@{PKI_REALM}"),
         Some(&format!("{PW}\n")),
     );
@@ -336,7 +308,8 @@ fn mit_kinit_errors_when_our_kdc_rejects_the_certificate() {
 }
 
 fn kinit_anonymous(env: &str, cc: &str) -> (i32, String) {
-    run(
+    exec_in(
+        KDC_CONTAINER,
         &format!("{env} KRB5CCNAME={cc} KRB5_TRACE=/dev/stderr kinit -n @{PKI_REALM} < /dev/null"),
         None,
     )
@@ -349,7 +322,11 @@ fn mit_kinit_anonymous_logs_in_to_our_kdc() {
     let (code, out) = kinit_anonymous(&env, "/tmp/cc_pk_anon");
     assert_eq!(code, 0, "kinit -n: {out}");
     assert!(out.contains("PKINIT client verified DH reply"), "{out}");
-    let (_, klist) = run(&format!("{env} KRB5CCNAME=/tmp/cc_pk_anon klist -f"), None);
+    let (_, klist) = exec_in(
+        KDC_CONTAINER,
+        &format!("{env} KRB5CCNAME=/tmp/cc_pk_anon klist -f"),
+        None,
+    );
     assert!(
         klist.contains("Default principal: WELLKNOWN/ANONYMOUS@WELLKNOWN:ANONYMOUS"),
         "{klist}"
@@ -372,7 +349,8 @@ fn mit_kinit_armors_with_an_anonymous_ticket_from_our_kdc() {
     let env = mit_conf(PORT, "ca", "");
     let (code, out) = kinit_anonymous(&env, "/tmp/cc_pk_anon_armor");
     assert_eq!(code, 0, "kinit -n: {out}");
-    let (code, out) = run(
+    let (code, out) = exec_in(
+        KDC_CONTAINER,
         &format!(
             "{env} KRB5CCNAME=/tmp/cc_pk_armored KRB5_TRACE=/dev/stderr \
              kinit -T /tmp/cc_pk_anon_armor armoruser@{PKI_REALM}"

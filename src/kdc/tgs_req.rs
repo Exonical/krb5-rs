@@ -32,8 +32,8 @@ use crate::types::error_codes::*;
 use crate::types::{
     ApOptions, ApReq, Authenticator, AuthorizationDataElement, Checksum, CksumType, EncKdcRepPart,
     EncTgsRepPart, EncTicketPart, EncryptedData, EncryptionKey, KdcOptions, KdcRep, KdcReq,
-    KerberosFlags, KerberosTime, LastReqEntry, PaDataType, PrincipalName, Realm, TgsRep,
-    TicketFlags, TransitedEncoding,
+    KerberosFlags, KerberosTime, LastReqEntry, MessageType, PaDataType, PrincipalName, Realm,
+    TgsRep, TicketFlags, TransitedEncoding, PVNO,
 };
 use crate::Krb5Error;
 
@@ -347,7 +347,7 @@ impl<S: PrincipalStore> Kdc<S> {
         now: DateTime<Utc>,
         ctx: &mut ErrorContext,
     ) -> Result<Vec<u8>, KdcError> {
-        if req.msg_type != 12 {
+        if req.msg_type != MessageType::TgsReq as i32 {
             return Err(KdcError::generic("VALIDATE_MESSAGE_TYPE"));
         }
         let hdr = self.verify_header(req, raw, now, ctx).await?;
@@ -444,7 +444,8 @@ impl<S: PrincipalStore> Kdc<S> {
         let pa_tgs = find_padata(req.padata.as_deref(), PaDataType::TgsReq)
             .ok_or_else(|| KdcError::new(KDC_ERR_PADATA_TYPE_NOSUPP, STATUS))?;
         let ap_bytes = pa_tgs.padata_value.as_ref();
-        let ap: ApReq = rasn::der::decode(ap_bytes).map_err(|_| KdcError::generic(STATUS))?;
+        let ap: ApReq =
+            rasn::der::decode(ap_bytes).map_err(|e| KdcError::generic_from(STATUS, e))?;
         if ap
             .ap_options
             .intersects(ApOptions::USE_SESSION_KEY | ApOptions::MUTUAL_REQUIRED)
@@ -472,7 +473,7 @@ impl<S: PrincipalStore> Kdc<S> {
         let etype = (!local_tgs).then_some(ap.ticket.enc_part.etype);
         let kvno = match ap.ticket.enc_part.kvno {
             Some(k) if k != 0 => {
-                KvnoSel::Exact(u32::try_from(k).map_err(|_| KdcError::generic(STATUS))?)
+                KvnoSel::Exact(u32::try_from(k).map_err(|e| KdcError::generic_from(STATUS, e))?)
             }
             _ => KvnoSel::Any,
         };
@@ -528,7 +529,7 @@ impl<S: PrincipalStore> Kdc<S> {
             .cksum
             .as_ref()
             .ok_or_else(|| KdcError::new(KRB_AP_ERR_INAPP_CKSUM, STATUS))?;
-        let raw_body = raw_req_body(raw).map_err(|_| KdcError::generic(STATUS))?;
+        let raw_body = raw_req_body(raw).map_err(|e| KdcError::generic_from(STATUS, e))?;
         comp_cksum(&header.key, raw_body, cksum)?;
 
         Ok(VerifiedHeader {
@@ -1226,8 +1227,8 @@ impl<S: PrincipalStore> Kdc<S> {
                 }
             },
         )?;
-        let kvno =
-            i32::try_from(server_key.kvno).map_err(|_| KdcError::generic("FINDING_SERVER_KEY"))?;
+        let kvno = i32::try_from(server_key.kvno)
+            .map_err(|e| KdcError::generic_from("FINDING_SERVER_KEY", e))?;
         let ticket_sname = if opts.intersects(KdcOptions::RENEW | KdcOptions::VALIDATE) {
             ap.ticket.sname.clone()
         } else if is_referral {
@@ -1307,11 +1308,11 @@ impl<S: PrincipalStore> Kdc<S> {
                 reply_usage,
                 &rasn::der::encode(&enc)?,
             )
-            .map_err(|_| KdcError::generic("ENCRYPT_REPLY"))?;
+            .map_err(|e| KdcError::generic_from("ENCRYPT_REPLY", e))?;
 
         let rep = TgsRep(KdcRep {
-            pvno: 5,
-            msg_type: 13,
+            pvno: PVNO,
+            msg_type: MessageType::TgsRep as i32,
             padata: outer_padata,
             crealm: outer_crealm,
             cname: outer_cname,

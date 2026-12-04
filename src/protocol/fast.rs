@@ -17,9 +17,6 @@ use super::credential::Credential;
 /// FX-FAST-ARMOR-AP-REQUEST armor type (RFC 6113 §5.4.1).
 pub const FX_FAST_ARMOR_AP_REQUEST: i32 = 1;
 
-/// PA-TGS-REQ padata type (RFC 4120 §7.5.1).
-const PA_TGS_REQ: i32 = 1;
-
 /// Which KDC message a FAST request wraps (encoder selection).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastMsgType {
@@ -180,10 +177,12 @@ impl FastState {
 
         // Inner padata: the request padata minus PA-TGS-REQ entries.
         let original = req.padata.clone().unwrap_or_default();
-        let tgs_pa = original.iter().find(|pa| pa.padata_type == PA_TGS_REQ);
+        let tgs_pa = original
+            .iter()
+            .find(|pa| pa.padata_type == PaDataType::TgsReq as i32);
         let inner_padata: Vec<PaData> = original
             .iter()
-            .filter(|pa| pa.padata_type != PA_TGS_REQ)
+            .filter(|pa| pa.padata_type != PaDataType::TgsReq as i32)
             .cloned()
             .collect();
 
@@ -233,7 +232,7 @@ impl FastState {
                 list.extend(
                     original
                         .iter()
-                        .filter(|pa| pa.padata_type != PA_TGS_REQ)
+                        .filter(|pa| pa.padata_type != PaDataType::TgsReq as i32)
                         .cloned(),
                 );
                 list
@@ -411,7 +410,7 @@ impl Default for FastState {
 fn inner_padata_len(original: &[PaData]) -> usize {
     original
         .iter()
-        .filter(|pa| pa.padata_type != PA_TGS_REQ)
+        .filter(|pa| pa.padata_type != PaDataType::TgsReq as i32)
         .count()
 }
 
