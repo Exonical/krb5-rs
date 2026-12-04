@@ -23,7 +23,7 @@ use krb5_rs::kdc::kdb::kprop::ReplayCache;
 use krb5_rs::kdc::kdb::master::encrypt_key;
 use krb5_rs::kdc::kdb::mit::mkey::entry_mkvno;
 use krb5_rs::kdc::kdb::mit::ulog::{Last, Ulog, UpdateStatus, XdrReader, XdrWriter};
-use krb5_rs::kdc::kdb::mit::{parse_name_with_default, MitEntry};
+use krb5_rs::kdc::kdb::mit::{parse_name_with_default, MitEntry, TL_ALIAS_TARGET};
 use krb5_rs::kdc::kdb::mit::{
     set_key_change, set_mod_princ, set_string_attr, KeyData as MitKeyData, TlData,
 };
@@ -976,9 +976,6 @@ fn setkey_data(keys: kadm5::SetKeys) -> Result<Vec<kadm5::KeyData>, u32> {
     }
 }
 
-/// `KRB5_TL_ALIAS_TARGET` (`kdb.h`).
-const ALIAS_TARGET: u16 = 0x000c;
-
 /// `KRB5_KDB_ALIAS_UNSUPPORTED` (`kdb5_err.et`), which MIT's kadmind returns
 /// for renaming an alias (`krb5_db_rename_principal`, `kdb5.c:1077-1083`).
 const KDB_ALIAS_UNSUPPORTED: u32 = 2_514_958_848 + 46;
@@ -1593,7 +1590,7 @@ impl Kadm5 {
                 let res = hooks.rename(Stage::Precommit, &starget, &dtarget);
                 let res = res.and_then(|()| {
                     self.store.rename_raw(&sname, &srealm, |mut e, _| {
-                        if tl_bytes(&e, ALIAS_TARGET).is_some() {
+                        if tl_bytes(&e, TL_ALIAS_TARGET).is_some() {
                             return Err(StoreError::rejected(ALIAS_UNSUPPORTED));
                         }
                         specialize_salt(&mut e);
@@ -1657,7 +1654,7 @@ impl Kadm5 {
                 last_failed: 0,
                 fail_auth_count: 0,
                 tl_data: vec![TlData {
-                    kind: ALIAS_TARGET,
+                    kind: TL_ALIAS_TARGET,
                     data,
                 }],
                 key_data: Vec::new(),
