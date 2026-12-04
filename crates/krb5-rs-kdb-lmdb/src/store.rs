@@ -472,6 +472,20 @@ impl LmdbStore {
         self.inner.ulog.as_ref().map(Ulog::lock).transpose()
     }
 
+    /// The update logging `current` -> `new` will record, built before the
+    /// write so a record the log rejects is not stored unreplicated; `None`
+    /// (nothing to reject) when no ulog is configured.
+    fn logged_update(
+        &self,
+        current: Option<&MitEntry>,
+        new: &MitEntry,
+    ) -> Result<Option<Update>, StoreError> {
+        match self.inner.ulog {
+            Some(_) => update_from_entry(current, new).map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn log_held(&self, held: Option<&UlogLock<'_>>, mut update: Update) -> Result<(), StoreError> {
         match (self.inner.ulog.as_ref(), held) {
             (Some(ulog), Some(held)) => ulog.add_update_locked(held, &mut update),
@@ -911,7 +925,7 @@ impl LmdbStore {
         let mut raw = new_entry(&record, &self.master_keys(), &modifier)?;
         update_tl_data(&mut raw, tl);
         let (_, value) = raw.encode()?;
-        let update = update_from_entry(None, &raw)?;
+        let update = self.logged_update(None, &raw)?;
         let held = self.lock_ulog()?;
         let mut txn = self
             .inner
@@ -973,14 +987,17 @@ impl LmdbStore {
         if replaced {
             self.log_held(held.as_ref(), Update::deletion(key.clone()))?;
         }
-        self.log_held(held.as_ref(), update)
+        if let Some(update) = update {
+            self.log_held(held.as_ref(), update)?;
+        }
+        Ok(())
     }
 
     /// Store a new raw entry, such as an alias (`kdb_put_entry` of a fresh
     /// `krb5_db_entry`), and log it; `Conflict` if the name is taken.
     pub fn create_raw(&self, raw: &MitEntry) -> Result<(), StoreError> {
         let (key, value) = raw.encode()?;
-        let update = update_from_entry(None, raw)?;
+        let update = self.logged_update(None, raw)?;
         let held = self.lock_ulog()?;
         let mut txn = self
             .inner
@@ -1005,7 +1022,10 @@ impl LmdbStore {
             .map_err(|e| backend("writing principal", e))?;
         txn.commit()
             .map_err(|e| backend("committing principal", e))?;
-        self.log_held(held.as_ref(), update)
+        if let Some(update) = update {
+            self.log_held(held.as_ref(), update)?;
+        }
+        Ok(())
     }
 
     /// `krb5_db_def_rename_principal` (`lib/kdb/kdb_default.c:516-551`):
@@ -1036,7 +1056,7 @@ impl LmdbStore {
             .to_vec();
         let renamed = f(MitEntry::decode(&src, &value)?, &keys)?;
         let (dest, value) = renamed.encode()?;
-        let update = update_from_entry(None, &renamed)?;
+        let update = self.logged_update(None, &renamed)?;
         let (replaced, taken) = match self
             .inner
             .principal_db
@@ -1087,7 +1107,9 @@ impl LmdbStore {
         if replaced {
             self.log_held(held.as_ref(), Update::deletion(dest.clone()))?;
         }
-        self.log_held(held.as_ref(), update)?;
+        if let Some(update) = update {
+            self.log_held(held.as_ref(), update)?;
+        }
         self.log_held(held.as_ref(), Update::deletion(src))
     }
 
@@ -1149,7 +1171,7 @@ impl LmdbStore {
             })?
             .to_vec();
         let mut raw = MitEntry::decode(&key, &value)?;
-        let current = self.inner.ulog.as_ref().map(|_| raw.clone());
+        let current = raw.clone();
         let mut record = record_from_entry(&raw, &self.master_keys())?;
         f(&mut record)?;
         record.mod_time = Some(now_time());
@@ -1157,9 +1179,7 @@ impl LmdbStore {
         merge_record(&mut raw, &record, &self.master_keys(), Some(&modifier))?;
         update_tl_data(&mut raw, tl);
         let (_, value) = raw.encode()?;
-        let update = current
-            .map(|current| update_from_entry(Some(&current), &raw))
-            .transpose()?;
+        let update = self.logged_update(Some(&current), &raw)?;
         self.inner
             .principal_db
             .put(&mut txn, &key, &value)
@@ -1214,10 +1234,7 @@ impl LmdbStore {
             return Ok(false);
         }
         let (_, value) = raw.encode()?;
-        let update = match self.inner.ulog {
-            Some(_) => Some(update_from_entry(Some(&current), &raw)?),
-            None => None,
-        };
+        let update = self.logged_update(Some(&current), &raw)?;
         self.inner
             .principal_db
             .put(&mut txn, &key, &value)
@@ -3293,5 +3310,84 @@ mod tests {
             .map(|t| (t.kind, t.data.clone()))
             .collect();
         assert_eq!(got, vec![(301, b"b".to_vec()), (300, b"c".to_vec())]);
+    }
+
+    /// Every write path builds the update the same way: rejected with a ulog
+    /// before anything is stored, and not built at all without one.
+    #[tokio::test]
+    async fn create_rename_and_update_share_the_ulog_rule() {
+        use krb5_rs::kdc::kdb::mit::{TlData, LAST_PWD_CHANGE};
+        fn break_pw_change(entry: &mut MitEntry) {
+            entry.tl_data.retain(|t| t.kind != LAST_PWD_CHANGE);
+            entry.tl_data.push(TlData {
+                kind: LAST_PWD_CHANGE,
+                data: vec![1, 2, 3],
+            });
+        }
+        for iprop in [true, false] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let path = directory.path().join("principal");
+            let mut config = test_config(&path);
+            config.iprop.enabled = iprop;
+            config.iprop.logfile = directory.path().join("principal.ulog");
+            let master =
+                master_key_from_password("LMDB.TEST", "master password", 18).expect("master key");
+            let store = LmdbStore::create(&config, &master).expect("create LMDB");
+            assert_eq!(store.ulog().is_some(), iprop);
+            store
+                .create_principal(principal("alice"), None)
+                .await
+                .expect("create alice");
+            let alice = PrincipalName::new_principal("alice");
+            let carol = PrincipalName::new_principal("carol");
+            let dave = PrincipalName::new_principal("dave");
+            let before_alice = store
+                .get_raw(&alice, "LMDB.TEST")
+                .expect("read alice")
+                .expect("alice stored");
+
+            let mut bad = before_alice.clone();
+            bad.principal = carol.clone();
+            break_pw_change(&mut bad);
+            assert_eq!(store.create_raw(&bad).is_ok(), !iprop, "create_raw");
+            assert_eq!(
+                store
+                    .get_raw(&carol, "LMDB.TEST")
+                    .expect("read carol")
+                    .is_some(),
+                !iprop
+            );
+
+            let renamed = store.rename_raw(&alice, "LMDB.TEST", |mut e, _| {
+                e.principal = dave.clone();
+                break_pw_change(&mut e);
+                Ok(e)
+            });
+            assert_eq!(renamed.is_ok(), !iprop, "rename_raw");
+            assert_eq!(
+                store
+                    .get_raw(&dave, "LMDB.TEST")
+                    .expect("read dave")
+                    .is_some(),
+                !iprop
+            );
+
+            let target = if iprop { &alice } else { &dave };
+            let updated = store.update_raw(target, "LMDB.TEST", |e, _| {
+                e.max_life = 1234;
+                break_pw_change(e);
+                Ok(true)
+            });
+            assert_eq!(updated.is_ok(), !iprop, "update_raw");
+            if iprop {
+                assert_eq!(
+                    store
+                        .get_raw(&alice, "LMDB.TEST")
+                        .expect("read alice")
+                        .expect("alice stored"),
+                    before_alice
+                );
+            }
+        }
     }
 }
