@@ -22,6 +22,7 @@ pub use tl::{
     set_history_tl_data, set_key_change, set_mod_princ, set_string_attr, set_string_attr_in,
     string_attributes, update_tl_data, StringAttribute, ACTKVNO, CONSTRAINED_DELEGATION_ACL,
     KADM5_POLICY, KADM_DATA, LAST_ADMIN_UNLOCK, LAST_PWD_CHANGE, MAX_ALIAS_DEPTH, MKEY_AUX, MKVNO,
-    MOD_PRINC, STRING_ATTRS, TL_ALIAS_TARGET,
+    MOD_PRINC, SALTTYPE_NOREALM, SALTTYPE_NORMAL, SALTTYPE_ONLYREALM, SALTTYPE_SPECIAL,
+    STRING_ATTRS, TL_ALIAS_TARGET,
 };
 pub use xdr::OsaPrincipalData;

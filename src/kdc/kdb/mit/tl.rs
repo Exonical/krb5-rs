@@ -428,9 +428,9 @@ pub fn key_salt_from_data(
                 return Err(corrupt("MIT version-2 key-data has no salt field"));
             };
             match *salt_type {
-                0 => Ok(None),
-                2 => Ok(Some(salt_bytes(principal, realm, SaltType::NoRealm))),
-                3 => Ok(Some(realm.as_bytes().to_vec())),
+                SALTTYPE_NORMAL => Ok(None),
+                SALTTYPE_NOREALM => Ok(Some(salt_bytes(principal, realm, SaltType::NoRealm))),
+                SALTTYPE_ONLYREALM => Ok(Some(realm.as_bytes().to_vec())),
                 _ => Ok(Some(contents.clone())),
             }
         }
@@ -496,12 +496,12 @@ pub fn key_data_with_salt(
         None => (1, None),
         Some(salt) if salt == salt_bytes(principal, realm, SaltType::Normal) => (1, None),
         Some(salt) if salt == salt_bytes(principal, realm, SaltType::NoRealm) => {
-            (2, Some((2, salt.to_vec())))
+            (2, Some((SALTTYPE_NOREALM, salt.to_vec())))
         }
         Some(salt) if salt == salt_bytes(principal, realm, SaltType::OnlyRealm) => {
-            (2, Some((3, salt.to_vec())))
+            (2, Some((SALTTYPE_ONLYREALM, salt.to_vec())))
         }
-        Some(salt) => (2, Some((4, salt.to_vec()))),
+        Some(salt) => (2, Some((SALTTYPE_SPECIAL, salt.to_vec()))),
     };
     let mut fields = vec![(etype, encrypted)];
     if let Some(salt) = salt_field {
@@ -673,6 +673,15 @@ pub fn cert_match_attr(tl_data: &[TlData]) -> Result<Option<String>, StoreError>
 
 /// MIT `KRB5_TL_ALIAS_TARGET` (`kdb.h:266`).
 pub const TL_ALIAS_TARGET: u16 = 0x000c;
+
+/// MIT `KRB5_KDB_SALTTYPE_*` key-data salt types (`kdb.h:76-82`).
+pub const SALTTYPE_NORMAL: i16 = 0;
+/// MIT `KRB5_KDB_SALTTYPE_NOREALM`.
+pub const SALTTYPE_NOREALM: i16 = 2;
+/// MIT `KRB5_KDB_SALTTYPE_ONLYREALM`.
+pub const SALTTYPE_ONLYREALM: i16 = 3;
+/// MIT `KRB5_KDB_SALTTYPE_SPECIAL`.
+pub const SALTTYPE_SPECIAL: i16 = 4;
 
 /// How many aliases `krb5_db_get_principal` follows (`MAX_ALIAS_DEPTH`).
 pub const MAX_ALIAS_DEPTH: usize = 10;
