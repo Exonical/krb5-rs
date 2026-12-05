@@ -52,9 +52,19 @@ impl KdcError {
         Self::generic(text).with_detail(cause)
     }
 
-    /// Record `cause` as the [`KdcError::detail`].
+    /// Record `cause` as the [`KdcError::detail`], with control characters
+    /// escaped: causes can carry admin- or client-supplied text (e.g. an
+    /// `otp` token type name) that must not break or forge log lines.
     pub(crate) fn with_detail(mut self, cause: impl std::fmt::Display) -> Self {
-        self.detail = Some(cause.to_string());
+        let mut detail = String::new();
+        for c in cause.to_string().chars() {
+            if c.is_control() {
+                detail.extend(c.escape_default());
+            } else {
+                detail.push(c);
+            }
+        }
+        self.detail = Some(detail);
         self
     }
 
@@ -236,6 +246,15 @@ fn typed_data_from_method_data(method_data: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::protocol::ap::ApError;
+
+    #[test]
+    fn with_detail_escapes_control_characters() {
+        let err = KdcError::generic("S").with_detail("unknown token type 'a\nForged: line\r\t'");
+        assert_eq!(
+            err.detail.as_deref(),
+            Some("unknown token type 'a\\nForged: line\\r\\t'")
+        );
+    }
 
     #[test]
     fn ap_error_code_maps_protocol_codes() {
