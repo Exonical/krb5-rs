@@ -267,8 +267,7 @@ fn verify_anonymous(
         )
         .map_err(|_| Krb5Error::Crypto("PA-PKINIT-KX decryption failed".into()))?;
     let kdc_key: EncryptionKey = rasn::der::decode(&plain)?;
-    let expected = crate::crypto::fx_cf2(&kdc_key, b"PKINIT", as_key, b"KEYEXCHANGE")
-        .map_err(|e| Krb5Error::Crypto(e.to_string()))?;
+    let expected = crate::crypto::fx_cf2(&kdc_key, b"PKINIT", as_key, b"KEYEXCHANGE")?;
     if expected.keytype != session.keytype || expected.key_bytes() != session.key_bytes() {
         return Err(BAD);
     }

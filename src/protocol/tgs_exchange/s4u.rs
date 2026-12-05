@@ -20,8 +20,6 @@ const KEYUSAGE_APP_DATA_CKSUM: i32 = 17;
 const KEYUSAGE_S4U_REQUEST: i32 = 26;
 /// `KRB5_KEYUSAGE_PA_S4U_X509_USER_REPLY`.
 const KEYUSAGE_S4U_REPLY: i32 = 27;
-/// `KRB5_NT_SRV_INST`.
-const NT_SRV_INST: i32 = 2;
 /// `KDC_TKT_COMMON_MASK` (krb5.hin), the ticket flags `FLAGS2OPTS` copies
 /// into the request options (get_creds.c:244).
 const KDC_TKT_COMMON_MASK: u32 = 0x5480_0000;
@@ -106,15 +104,13 @@ fn checksum_over(
     if cksum_type == CksumType::HmacMd5 as i32 {
         return hmac_md5_checksum(key.key_bytes(), usage, data)
             .map(|c| c.to_vec())
-            .map_err(|e| Krb5Error::Crypto(e.to_string()));
+            .map_err(Krb5Error::from);
     }
-    let profile = find_etype(key.keytype).map_err(|_| Krb5Error::UnsupportedEtype(key.keytype))?;
+    let profile = find_etype(key.keytype)?;
     if profile.checksum_type() != cksum_type {
         return Err(Krb5Error::ReplyValidation("S4U checksum type mismatch"));
     }
-    profile
-        .checksum(key.key_bytes(), usage, data)
-        .map_err(|e| Krb5Error::Crypto(e.to_string()))
+    Ok(profile.checksum(key.key_bytes(), usage, data)?)
 }
 
 fn bits(options: u32) -> rasn::types::BitString {
@@ -138,7 +134,7 @@ fn same_principal(a: &PrincipalName, a_realm: &str, b: &PrincipalName, b_realm: 
 
 fn tgs_name(realm: &str) -> Result<PrincipalName, Krb5Error> {
     Ok(PrincipalName {
-        name_type: NT_SRV_INST,
+        name_type: NameType::SrvInst as i32,
         name_string: vec![
             GeneralString::from_bytes(b"krbtgt").expect("ascii"),
             GeneralString::from_bytes(realm.as_bytes())

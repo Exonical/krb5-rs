@@ -31,9 +31,6 @@ use crate::types::{
     ANONYMOUS_REALM, PVNO,
 };
 
-/// `KRB5_NT_X500_PRINCIPAL`.
-const NT_X500_PRINCIPAL: i32 = 6;
-
 /// MIT `get_key_exp` (do_as_req.c:83-91).
 fn key_expiration(entry: &PrincipalEntry) -> Option<i64> {
     let exp = entry.expiration.as_ref().map(ts).filter(|&t| t != 0);
@@ -173,7 +170,7 @@ impl<S: PrincipalStore> Kdc<S> {
             .flatten()
             .find(|p| p.padata_type == PaDataType::S4uX509User as i32)
             .map(|p| p.padata_value.as_ref())
-            .filter(|c| !c.is_empty() && cname.name_type == NT_X500_PRINCIPAL);
+            .filter(|c| !c.is_empty() && cname.name_type == NameType::X500Principal as i32);
         let found = match cert {
             Some(c) => {
                 self.lookup_s4u_x509(c, cname, realm, true, "LOOKING_UP_CLIENT")
