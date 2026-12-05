@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use krb5_rs::kdc::kdb::mit::mkey::{entry_mkvno, MasterKeys};
-use krb5_rs::kdc::kdb::mit::ulog::{entry_from_update, update_from_entry, Ulog, UlogLock, Update};
+use krb5_rs::kdc::kdb::mit::ulog::{
+    entry_from_update, lock_ulog, log_held, logged_update, reset_ulog, Ulog, Update,
+};
 use krb5_rs::kdc::kdb::mit::{
     merge_policy, merge_record, new_entry, policy_from_entry, record_from_entry, unparse_name,
     update_tl_data, MitEntry, MitPolicy, TlData, ACTKVNO, MKVNO,
@@ -388,35 +390,6 @@ impl Db2Store {
         &self.inner.options
     }
 
-    fn lock_ulog(&self) -> Result<Option<UlogLock<'_>>, StoreError> {
-        self.inner.ulog.as_ref().map(Ulog::lock).transpose()
-    }
-
-    /// The update logging `current` -> `new` will record, built before the
-    /// write so a record the log rejects is not stored unreplicated.
-    /// `None` (nothing to reject) when no ulog is configured.
-    fn logged_update(
-        &self,
-        current: Option<&MitEntry>,
-        new: &MitEntry,
-    ) -> Result<Option<Update>, StoreError> {
-        match self.inner.ulog {
-            Some(_) => update_from_entry(current, new).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    fn log_held(&self, held: Option<&UlogLock<'_>>, mut update: Update) -> Result<(), StoreError> {
-        match (self.inner.ulog.as_ref(), held) {
-            (Some(ulog), Some(held)) => ulog.add_update_locked(held, &mut update),
-            _ => Ok(()),
-        }
-    }
-
-    fn reset_ulog(&self) -> Result<(), StoreError> {
-        self.inner.ulog.as_ref().map_or(Ok(()), Ulog::init_header)
-    }
-
     fn read(&self) -> Result<Guard<'_>, StoreError> {
         self.inner
             .files
@@ -643,8 +616,8 @@ impl Db2Store {
 
     pub fn create_raw(&self, raw: &MitEntry) -> Result<(), StoreError> {
         let (key, _) = encode_entry(raw)?;
-        let update = self.logged_update(None, raw)?;
-        let held = self.lock_ulog()?;
+        let update = logged_update(self.ulog(), None, raw)?;
+        let held = lock_ulog(self.ulog())?;
         let replaced = {
             let mut g = self.write()?;
             let replaced = match get_entry(&mut g, &key)? {
@@ -661,10 +634,10 @@ impl Db2Store {
         // replaced alias there first.
         if replaced {
             let name = unparse_name(&raw.principal, &raw.realm);
-            self.log_held(held.as_ref(), Update::deletion(name))?;
+            log_held(self.ulog(), held.as_ref(), Update::deletion(name))?;
         }
         if let Some(update) = update {
-            self.log_held(held.as_ref(), update)?;
+            log_held(self.ulog(), held.as_ref(), update)?;
         }
         Ok(())
     }
@@ -677,7 +650,7 @@ impl Db2Store {
         let keys = self.master_keys().clone();
         let src_name = unparse_name(name, realm);
         let src = db_key(&src_name);
-        let held = self.lock_ulog()?;
+        let held = lock_ulog(self.ulog())?;
         let (renamed, replaced, update) = {
             let mut g = self.write()?;
             let entry = get_entry(&mut g, &src)?.ok_or_else(|| {
@@ -685,7 +658,7 @@ impl Db2Store {
             })?;
             let renamed = f(entry, &keys)?;
             let (dest, _) = encode_entry(&renamed)?;
-            let update = self.logged_update(None, &renamed)?;
+            let update = logged_update(self.ulog(), None, &renamed)?;
             let replaced = match get_entry(&mut g, &dest)? {
                 Some(old) if resolves(|k| get_entry(&mut g, k), old.clone())? => {
                     return Err(exists_error(&dest));
@@ -701,12 +674,12 @@ impl Db2Store {
         // replaced alias there first.
         if replaced {
             let name = unparse_name(&renamed.principal, &renamed.realm);
-            self.log_held(held.as_ref(), Update::deletion(name))?;
+            log_held(self.ulog(), held.as_ref(), Update::deletion(name))?;
         }
         if let Some(update) = update {
-            self.log_held(held.as_ref(), update)?;
+            log_held(self.ulog(), held.as_ref(), update)?;
         }
-        self.log_held(held.as_ref(), Update::deletion(src_name))
+        log_held(self.ulog(), held.as_ref(), Update::deletion(src_name))
     }
 
     fn update_principal_sync<F>(
@@ -734,7 +707,7 @@ impl Db2Store {
     {
         self.refresh_master()?;
         let key = db_key(&unparse_name(name, realm));
-        let held = self.lock_ulog()?;
+        let held = lock_ulog(self.ulog())?;
         let (update, record) = {
             let mut g = self.write()?;
             let mut raw = get_entry(&mut g, &key)?.ok_or_else(|| {
@@ -748,13 +721,13 @@ impl Db2Store {
             record.mod_by = Some(modifier.clone());
             merge_record(&mut raw, &record, &keys, Some(&modifier))?;
             update_tl_data(&mut raw, tl);
-            let update = self.logged_update(Some(&current), &raw)?;
+            let update = logged_update(self.ulog(), Some(&current), &raw)?;
             put_entry(&mut g, &raw)?;
             g.commit().map_err(|e| io_err("writing principal", e))?;
             (update, record)
         };
         if let Some(update) = update {
-            self.log_held(held.as_ref(), update)?;
+            log_held(self.ulog(), held.as_ref(), update)?;
         }
         Ok(record)
     }
@@ -775,7 +748,7 @@ impl Db2Store {
         self.refresh_master()?;
         let keys = self.master_keys().clone();
         let key = db_key(&unparse_name(name, realm));
-        let held = self.lock_ulog()?;
+        let held = lock_ulog(self.ulog())?;
         let update = {
             let mut g = self.write()?;
             let mut raw = get_entry(&mut g, &key)?.ok_or_else(|| {
@@ -785,24 +758,24 @@ impl Db2Store {
             if !f(&mut raw, &keys)? {
                 return Ok(false);
             }
-            let update = self.logged_update(Some(&current), &raw)?;
+            let update = logged_update(self.ulog(), Some(&current), &raw)?;
             put_entry(&mut g, &raw)?;
             g.commit().map_err(|e| io_err("writing principal", e))?;
             update
         };
         if let Some(update) = update {
-            self.log_held(held.as_ref(), update)?;
+            log_held(self.ulog(), held.as_ref(), update)?;
         }
         self.refresh_master()?;
         Ok(true)
     }
 
     fn delete_principal_sync(&self, name: &PrincipalName, realm: &str) -> Result<bool, StoreError> {
-        let held = self.lock_ulog()?;
+        let held = lock_ulog(self.ulog())?;
         let name = unparse_name(name, realm);
         let deleted = self.delete_unlogged(&name)?;
         if deleted {
-            self.log_held(held.as_ref(), Update::deletion(name))?;
+            log_held(self.ulog(), held.as_ref(), Update::deletion(name))?;
         }
         Ok(deleted)
     }
@@ -869,7 +842,7 @@ impl Db2Store {
                 .map_err(|e| io_err("writing policy", e))?;
             g.commit().map_err(|e| io_err("writing policy", e))?;
         }
-        self.reset_ulog()
+        reset_ulog(self.ulog())
     }
 
     fn update_policy_sync<F>(&self, name: &str, mut f: F) -> Result<Policy, StoreError>
@@ -897,7 +870,7 @@ impl Db2Store {
             g.commit().map_err(|e| io_err("writing policy", e))?;
             policy
         };
-        self.reset_ulog()?;
+        reset_ulog(self.ulog())?;
         Ok(policy)
     }
 
@@ -914,7 +887,7 @@ impl Db2Store {
             deleted
         };
         if deleted {
-            self.reset_ulog()?;
+            reset_ulog(self.ulog())?;
         }
         Ok(deleted)
     }
@@ -952,7 +925,7 @@ impl Db2Store {
             true => Some(Ulog::map(&config.iprop.logfile, config.iprop.ulogsize)?),
             false => None,
         };
-        let held = ulog.as_ref().map(Ulog::lock).transpose()?;
+        let held = lock_ulog(ulog.as_ref())?;
         let mut logged = Vec::new();
         if update {
             let files = Db2Files::open(&base, options.hash)
@@ -970,8 +943,8 @@ impl Db2Store {
                     Some(current) => Some(current.clone()),
                     None => get_entry(&mut g, &key)?,
                 };
-                if ulog.is_some() && i >= log_from {
-                    logged.push(update_from_entry(current.as_ref(), entry)?);
+                if i >= log_from {
+                    logged.extend(logged_update(ulog.as_ref(), current.as_ref(), entry)?);
                 }
                 let mut entry = entry.clone();
                 if let (true, Some(current)) = (merge_nra, current.as_ref()) {

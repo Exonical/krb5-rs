@@ -7,7 +7,9 @@ use fs2::FileExt;
 use heed::types::Bytes;
 use heed::{Database, Env, EnvFlags, EnvOpenOptions, WithTls, WithoutTls};
 use krb5_rs::kdc::kdb::mit::mkey::{entry_mkvno, MasterKeys};
-use krb5_rs::kdc::kdb::mit::ulog::{entry_from_update, update_from_entry, Ulog, UlogLock, Update};
+use krb5_rs::kdc::kdb::mit::ulog::{
+    entry_from_update, lock_ulog, log_held, logged_update, reset_ulog, Ulog, Update,
+};
 use krb5_rs::kdc::kdb::mit::{
     decode_lockout, encode_lockout, merge_policy, merge_record, new_entry, policy_from_entry,
     record_from_entry, unparse_name, update_tl_data, MitEntry, MitPolicy, TlData, ACTKVNO, MKVNO,
@@ -466,39 +468,6 @@ impl LmdbStore {
         self.inner.ulog.as_ref()
     }
 
-    /// Hold the update log across a database write and its log entry
-    /// (`krb5_db_put_principal`, `lib/kdb/kdb5.c:981-1051`).
-    fn lock_ulog(&self) -> Result<Option<UlogLock<'_>>, StoreError> {
-        self.inner.ulog.as_ref().map(Ulog::lock).transpose()
-    }
-
-    /// The update logging `current` -> `new` will record, built before the
-    /// write so a record the log rejects is not stored unreplicated; `None`
-    /// (nothing to reject) when no ulog is configured.
-    fn logged_update(
-        &self,
-        current: Option<&MitEntry>,
-        new: &MitEntry,
-    ) -> Result<Option<Update>, StoreError> {
-        match self.inner.ulog {
-            Some(_) => update_from_entry(current, new).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    fn log_held(&self, held: Option<&UlogLock<'_>>, mut update: Update) -> Result<(), StoreError> {
-        match (self.inner.ulog.as_ref(), held) {
-            (Some(ulog), Some(held)) => ulog.add_update_locked(held, &mut update),
-            _ => Ok(()),
-        }
-    }
-
-    /// Policy changes reinitialize the ulog so replicas resync fully
-    /// (`lib/kdb/kdb5.c:2441-2525`).
-    fn reset_ulog(&self) -> Result<(), StoreError> {
-        self.inner.ulog.as_ref().map_or(Ok(()), Ulog::init_header)
-    }
-
     fn sync_all(&self) -> Result<(), StoreError> {
         self.inner
             .main_env
@@ -925,8 +894,8 @@ impl LmdbStore {
         let mut raw = new_entry(&record, &self.master_keys(), &modifier)?;
         update_tl_data(&mut raw, tl);
         let (_, value) = raw.encode()?;
-        let update = self.logged_update(None, &raw)?;
-        let held = self.lock_ulog()?;
+        let update = logged_update(self.ulog(), None, &raw)?;
+        let held = lock_ulog(self.ulog())?;
         let mut txn = self
             .inner
             .main_env
@@ -985,10 +954,10 @@ impl LmdbStore {
         // Replicas merge an update into the entry they hold, so delete the
         // replaced alias there first.
         if replaced {
-            self.log_held(held.as_ref(), Update::deletion(key.clone()))?;
+            log_held(self.ulog(), held.as_ref(), Update::deletion(key.clone()))?;
         }
         if let Some(update) = update {
-            self.log_held(held.as_ref(), update)?;
+            log_held(self.ulog(), held.as_ref(), update)?;
         }
         Ok(())
     }
@@ -997,8 +966,8 @@ impl LmdbStore {
     /// `krb5_db_entry`), and log it; `Conflict` if the name is taken.
     pub fn create_raw(&self, raw: &MitEntry) -> Result<(), StoreError> {
         let (key, value) = raw.encode()?;
-        let update = self.logged_update(None, raw)?;
-        let held = self.lock_ulog()?;
+        let update = logged_update(self.ulog(), None, raw)?;
+        let held = lock_ulog(self.ulog())?;
         let mut txn = self
             .inner
             .main_env
@@ -1023,7 +992,7 @@ impl LmdbStore {
         txn.commit()
             .map_err(|e| backend("committing principal", e))?;
         if let Some(update) = update {
-            self.log_held(held.as_ref(), update)?;
+            log_held(self.ulog(), held.as_ref(), update)?;
         }
         Ok(())
     }
@@ -1039,7 +1008,7 @@ impl LmdbStore {
         self.refresh_master()?;
         let keys = self.master_keys().clone();
         let src = unparse_name(name, realm);
-        let held = self.lock_ulog()?;
+        let held = lock_ulog(self.ulog())?;
         let mut txn = self
             .inner
             .main_env
@@ -1056,7 +1025,7 @@ impl LmdbStore {
             .to_vec();
         let renamed = f(MitEntry::decode(&src, &value)?, &keys)?;
         let (dest, value) = renamed.encode()?;
-        let update = self.logged_update(None, &renamed)?;
+        let update = logged_update(self.ulog(), None, &renamed)?;
         let (replaced, taken) = match self
             .inner
             .principal_db
@@ -1105,12 +1074,12 @@ impl LmdbStore {
         // Replicas merge an update into the entry they hold, so delete the
         // replaced alias there first.
         if replaced {
-            self.log_held(held.as_ref(), Update::deletion(dest.clone()))?;
+            log_held(self.ulog(), held.as_ref(), Update::deletion(dest.clone()))?;
         }
         if let Some(update) = update {
-            self.log_held(held.as_ref(), update)?;
+            log_held(self.ulog(), held.as_ref(), update)?;
         }
-        self.log_held(held.as_ref(), Update::deletion(src))
+        log_held(self.ulog(), held.as_ref(), Update::deletion(src))
     }
 
     #[cfg(test)]
@@ -1155,7 +1124,7 @@ impl LmdbStore {
     {
         self.refresh_master()?;
         let key = unparse_name(name, realm);
-        let held = self.lock_ulog()?;
+        let held = lock_ulog(self.ulog())?;
         let mut txn = self
             .inner
             .main_env
@@ -1179,7 +1148,7 @@ impl LmdbStore {
         merge_record(&mut raw, &record, &self.master_keys(), Some(&modifier))?;
         update_tl_data(&mut raw, tl);
         let (_, value) = raw.encode()?;
-        let update = self.logged_update(Some(&current), &raw)?;
+        let update = logged_update(self.ulog(), Some(&current), &raw)?;
         self.inner
             .principal_db
             .put(&mut txn, &key, &value)
@@ -1187,7 +1156,7 @@ impl LmdbStore {
         txn.commit()
             .map_err(|e| backend("committing updated principal", e))?;
         if let Some(update) = update {
-            self.log_held(held.as_ref(), update)?;
+            log_held(self.ulog(), held.as_ref(), update)?;
         }
         Ok(record)
     }
@@ -1213,7 +1182,7 @@ impl LmdbStore {
         self.refresh_master()?;
         let keys = self.master_keys().clone();
         let key = unparse_name(name, realm);
-        let held = self.lock_ulog()?;
+        let held = lock_ulog(self.ulog())?;
         let mut txn = self
             .inner
             .main_env
@@ -1234,7 +1203,7 @@ impl LmdbStore {
             return Ok(false);
         }
         let (_, value) = raw.encode()?;
-        let update = self.logged_update(Some(&current), &raw)?;
+        let update = logged_update(self.ulog(), Some(&current), &raw)?;
         self.inner
             .principal_db
             .put(&mut txn, &key, &value)
@@ -1242,18 +1211,18 @@ impl LmdbStore {
         txn.commit()
             .map_err(|e| backend("committing updated principal", e))?;
         if let Some(update) = update {
-            self.log_held(held.as_ref(), update)?;
+            log_held(self.ulog(), held.as_ref(), update)?;
         }
         self.refresh_master()?;
         Ok(true)
     }
 
     fn delete_principal_sync(&self, name: &PrincipalName, realm: &str) -> Result<bool, StoreError> {
-        let held = self.lock_ulog()?;
+        let held = lock_ulog(self.ulog())?;
         let key = unparse_name(name, realm);
         let deleted = self.delete_unlogged(&key)?;
         if deleted {
-            self.log_held(held.as_ref(), Update::deletion(key))?;
+            log_held(self.ulog(), held.as_ref(), Update::deletion(key))?;
         }
         Ok(deleted)
     }
@@ -1343,7 +1312,7 @@ impl LmdbStore {
 
     fn create_policy_sync(&self, policy: Policy) -> Result<(), StoreError> {
         self.create_policy_unlogged(policy)?;
-        self.reset_ulog()
+        reset_ulog(self.ulog())
     }
 
     fn update_policy_sync<F>(&self, name: &str, f: F) -> Result<Policy, StoreError>
@@ -1351,14 +1320,14 @@ impl LmdbStore {
         F: FnMut(&mut Policy) -> Result<(), StoreError>,
     {
         let policy = self.update_policy_unlogged(name, f)?;
-        self.reset_ulog()?;
+        reset_ulog(self.ulog())?;
         Ok(policy)
     }
 
     fn delete_policy_sync(&self, name: &str) -> Result<bool, StoreError> {
         let deleted = self.delete_policy_unlogged(name)?;
         if deleted {
-            self.reset_ulog()?;
+            reset_ulog(self.ulog())?;
         }
         Ok(deleted)
     }
@@ -1538,7 +1507,7 @@ impl LmdbStore {
             true => Some(Ulog::map(&config.iprop.logfile, config.iprop.ulogsize)?),
             false => None,
         };
-        let held = ulog.as_ref().map(Ulog::lock).transpose()?;
+        let held = lock_ulog(ulog.as_ref())?;
         let mut logged = Vec::new();
         let env = open_main_env(&main, &options)?;
         let [principal_db, policy_db] = create_databases(&env, ["principal", "policy"])
@@ -1556,13 +1525,14 @@ impl LmdbStore {
         }
         for (i, entry) in entries.iter().enumerate() {
             let (key, value) = entry.encode()?;
+            // Only a logged load needs the entry being replaced.
             if ulog.is_some() && i >= log_from {
                 let current = principal_db
                     .get(&txn, &key)
                     .map_err(|e| backend("reading principal", e))?
                     .map(|v| MitEntry::decode(&key, v))
                     .transpose()?;
-                logged.push(update_from_entry(current.as_ref(), entry)?);
+                logged.extend(logged_update(ulog.as_ref(), current.as_ref(), entry)?);
             }
             principal_db
                 .put(&mut txn, &key, &value)
