@@ -11,8 +11,12 @@ use krb5_rs_kdb_db2::Db2Store;
 const REALM: &str = "IPROP.TEST";
 
 fn realm_config(dir: &std::path::Path) -> RealmConfig {
+    realm_config_with(dir, true)
+}
+
+fn realm_config_with(dir: &std::path::Path, iprop: bool) -> RealmConfig {
     let profile = Profile::parse(&format!(
-        "[realms]\n {REALM} = {{\n  database_name = {d}/principal\n  iprop_enable = true\n }}\n\
+        "[realms]\n {REALM} = {{\n  database_name = {d}/principal\n  iprop_enable = {iprop}\n }}\n\
          [dbmodules]\n {REALM} = {{\n  db_library = db2\n }}\n",
         d = dir.display()
     ))
@@ -95,4 +99,68 @@ async fn malformed_tl_data_is_rejected_before_it_is_stored() {
         before_alice
     );
     assert_eq!(store.raw_entry(&bob, REALM).unwrap().unwrap(), before_bob);
+}
+
+/// Every write path builds the update the same way: rejected with a ulog
+/// before anything is stored, and not built at all without one.
+#[tokio::test]
+async fn create_rename_and_update_share_the_ulog_rule() {
+    for iprop in [true, false] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = realm_config_with(dir.path(), iprop);
+        let master = master_key_from_password(REALM, "masterpw", 18).expect("master");
+        let store = Db2Store::create(&config, &master).expect("create");
+        assert_eq!(store.ulog().is_some(), iprop);
+        store
+            .create_principal(entry("alice"), None)
+            .await
+            .expect("create principal");
+        let alice = PrincipalName::new_principal("alice");
+        let carol = PrincipalName::new_principal("carol");
+        let dave = PrincipalName::new_principal("dave");
+        let before_alice = store
+            .raw_entry(&alice, REALM)
+            .expect("read alice")
+            .expect("alice stored");
+
+        let mut bad = before_alice.clone();
+        bad.principal = carol.clone();
+        break_pw_change(&mut bad);
+        assert_eq!(store.create_raw(&bad).is_ok(), !iprop, "create_raw");
+        assert_eq!(
+            store
+                .raw_entry(&carol, REALM)
+                .expect("read carol")
+                .is_some(),
+            !iprop
+        );
+
+        let renamed = store.rename_raw(&alice, REALM, |mut e, _| {
+            e.principal = dave.clone();
+            break_pw_change(&mut e);
+            Ok(e)
+        });
+        assert_eq!(renamed.is_ok(), !iprop, "rename_raw");
+        assert_eq!(
+            store.raw_entry(&dave, REALM).expect("read dave").is_some(),
+            !iprop
+        );
+
+        let target = if iprop { &alice } else { &dave };
+        let updated = store.update_raw(target, REALM, |e, _| {
+            e.max_life = 1234;
+            break_pw_change(e);
+            Ok(true)
+        });
+        assert_eq!(updated.is_ok(), !iprop, "update_raw");
+        if iprop {
+            assert_eq!(
+                store
+                    .raw_entry(&alice, REALM)
+                    .expect("read alice")
+                    .expect("alice stored"),
+                before_alice
+            );
+        }
+    }
 }

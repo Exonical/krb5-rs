@@ -394,13 +394,14 @@ impl Db2Store {
 
     /// The update logging `current` -> `new` will record, built before the
     /// write so a record the log rejects is not stored unreplicated.
+    /// `None` (nothing to reject) when no ulog is configured.
     fn logged_update(
         &self,
-        current: &MitEntry,
+        current: Option<&MitEntry>,
         new: &MitEntry,
     ) -> Result<Option<Update>, StoreError> {
         match self.inner.ulog {
-            Some(_) => update_from_entry(Some(current), new).map(Some),
+            Some(_) => update_from_entry(current, new).map(Some),
             None => Ok(None),
         }
     }
@@ -642,7 +643,7 @@ impl Db2Store {
 
     pub fn create_raw(&self, raw: &MitEntry) -> Result<(), StoreError> {
         let (key, _) = encode_entry(raw)?;
-        let update = update_from_entry(None, raw)?;
+        let update = self.logged_update(None, raw)?;
         let held = self.lock_ulog()?;
         let replaced = {
             let mut g = self.write()?;
@@ -662,7 +663,10 @@ impl Db2Store {
             let name = unparse_name(&raw.principal, &raw.realm);
             self.log_held(held.as_ref(), Update::deletion(name))?;
         }
-        self.log_held(held.as_ref(), update)
+        if let Some(update) = update {
+            self.log_held(held.as_ref(), update)?;
+        }
+        Ok(())
     }
 
     pub fn rename_raw<F>(&self, name: &PrincipalName, realm: &str, f: F) -> Result<(), StoreError>
@@ -681,7 +685,7 @@ impl Db2Store {
             })?;
             let renamed = f(entry, &keys)?;
             let (dest, _) = encode_entry(&renamed)?;
-            let update = update_from_entry(None, &renamed)?;
+            let update = self.logged_update(None, &renamed)?;
             let replaced = match get_entry(&mut g, &dest)? {
                 Some(old) if resolves(|k| get_entry(&mut g, k), old.clone())? => {
                     return Err(exists_error(&dest));
@@ -699,7 +703,9 @@ impl Db2Store {
             let name = unparse_name(&renamed.principal, &renamed.realm);
             self.log_held(held.as_ref(), Update::deletion(name))?;
         }
-        self.log_held(held.as_ref(), update)?;
+        if let Some(update) = update {
+            self.log_held(held.as_ref(), update)?;
+        }
         self.log_held(held.as_ref(), Update::deletion(src_name))
     }
 
@@ -742,7 +748,7 @@ impl Db2Store {
             record.mod_by = Some(modifier.clone());
             merge_record(&mut raw, &record, &keys, Some(&modifier))?;
             update_tl_data(&mut raw, tl);
-            let update = self.logged_update(&current, &raw)?;
+            let update = self.logged_update(Some(&current), &raw)?;
             put_entry(&mut g, &raw)?;
             g.commit().map_err(|e| io_err("writing principal", e))?;
             (update, record)
@@ -779,7 +785,7 @@ impl Db2Store {
             if !f(&mut raw, &keys)? {
                 return Ok(false);
             }
-            let update = self.logged_update(&current, &raw)?;
+            let update = self.logged_update(Some(&current), &raw)?;
             put_entry(&mut g, &raw)?;
             g.commit().map_err(|e| io_err("writing principal", e))?;
             update
