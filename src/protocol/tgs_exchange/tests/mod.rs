@@ -539,3 +539,17 @@ fn test_s4u2self_by_certificate_sends_it_without_pa_for_user() {
     );
     assert!(x.user_id.cname.expect("cname").name_string.is_empty());
 }
+
+#[test]
+fn test_s4u2self_unencodable_user_realm_is_invalid_request() {
+    let mut exchange = TgsExchange::s4u2self(
+        make_tgt("EXAMPLE.COM"),
+        PrincipalName::new_principal("user"),
+        "EXAMPLE\u{80}",
+        TgsOptions::default(),
+    );
+    assert!(matches!(
+        exchange.step(&[]),
+        Err(Krb5Error::InvalidRequest("invalid realm string"))
+    ));
+}

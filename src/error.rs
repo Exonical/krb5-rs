@@ -18,7 +18,7 @@ pub enum Krb5Error {
     #[error("reply validation failed: {0}")]
     ReplyValidation(&'static str),
 
-    /// AS-REQ/TGS-REQ could not be built from the local configuration.
+    /// AS-REQ/TGS-REQ/AP-REQ could not be built from the local configuration.
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
 
