@@ -12,24 +12,20 @@ pub fn krb_error_msg(
     stime: Option<KerberosTime>,
     e_data: Option<Vec<u8>>,
 ) -> KrbErrorMsg {
+    let stime = stime.unwrap_or_else(|| {
+        chrono::DateTime::from_timestamp(0, 0)
+            .expect("epoch")
+            .fixed_offset()
+    });
     KrbErrorMsg {
-        pvno: 5,
-        msg_type: 30,
-        ctime: None,
-        cusec: None,
-        stime: stime.unwrap_or_else(|| {
-            chrono::DateTime::from_timestamp(0, 0)
-                .expect("epoch")
-                .fixed_offset()
-        }),
-        susec: 0,
-        error_code: code,
-        crealm: None,
-        cname: None,
-        realm: GeneralString::from_bytes(realm.as_bytes()).expect("realm"),
-        sname: PrincipalName::new_srv_inst("krbtgt", realm),
-        e_text: None,
         e_data: e_data.map(OctetString::from),
+        ..KrbErrorMsg::new(
+            code,
+            GeneralString::from_bytes(realm.as_bytes()).expect("realm"),
+            PrincipalName::new_srv_inst("krbtgt", realm),
+            stime,
+            0,
+        )
     }
 }
 

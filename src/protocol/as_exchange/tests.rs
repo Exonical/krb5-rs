@@ -297,21 +297,13 @@ fn test_exchange_kdc_error_propagated() {
 fn build_krb_error(error_code: i32, server_realm: Option<&str>) -> Vec<u8> {
     let realm_str = server_realm.unwrap_or("EXAMPLE.COM");
     let now = now_kerberos();
-    let krb_error = KrbErrorMsg {
-        pvno: 5,
-        msg_type: 30,
-        ctime: None,
-        cusec: None,
-        stime: now,
-        susec: 0,
+    let krb_error = KrbErrorMsg::new(
         error_code,
-        crealm: None,
-        cname: None,
-        realm: GeneralString::from_bytes(realm_str.as_bytes()).expect("realm"),
-        sname: PrincipalName::new_srv_inst("krbtgt", realm_str),
-        e_text: None,
-        e_data: None,
-    };
+        GeneralString::from_bytes(realm_str.as_bytes()).expect("realm"),
+        PrincipalName::new_srv_inst("krbtgt", realm_str),
+        now,
+        0,
+    );
     rasn::der::encode(&krb_error).expect("encode KRB-ERROR")
 }
 
@@ -362,19 +354,14 @@ fn build_preauth_required_error() -> Vec<u8> {
 
     let now = now_kerberos();
     let krb_error = KrbErrorMsg {
-        pvno: 5,
-        msg_type: 30,
-        ctime: None,
-        cusec: None,
-        stime: now,
-        susec: 0,
-        error_code: KDC_ERR_PREAUTH_REQUIRED,
-        crealm: None,
-        cname: None,
-        realm: GeneralString::from_bytes(b"EXAMPLE.COM").expect("realm"),
-        sname: PrincipalName::new_srv_inst("krbtgt", "EXAMPLE.COM"),
-        e_text: None,
         e_data: Some(e_data.into()),
+        ..KrbErrorMsg::new(
+            KDC_ERR_PREAUTH_REQUIRED,
+            GeneralString::from_bytes(b"EXAMPLE.COM").expect("realm"),
+            PrincipalName::new_srv_inst("krbtgt", "EXAMPLE.COM"),
+            now,
+            0,
+        )
     };
     rasn::der::encode(&krb_error).expect("encode KRB-ERROR")
 }
