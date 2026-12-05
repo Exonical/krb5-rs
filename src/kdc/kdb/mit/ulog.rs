@@ -1575,6 +1575,47 @@ impl Ulog {
     }
 }
 
+// The write protocol every KDB backend follows around an optional ulog
+// (`krb5_db_put_principal`, `lib/kdb/kdb5.c:981-1051`): build the update,
+// lock the log, write the database, then append the update under the lock.
+
+/// Hold `ulog`, if configured, for the duration of a database write.
+pub fn lock_ulog(ulog: Option<&Ulog>) -> Result<Option<UlogLock<'_>>, StoreError> {
+    ulog.map(Ulog::lock).transpose()
+}
+
+/// The update logging `current` -> `new` will record, built before the
+/// write so a record the log rejects is not stored unreplicated; `None`
+/// (nothing to reject) when no ulog is configured.
+pub fn logged_update(
+    ulog: Option<&Ulog>,
+    current: Option<&MitEntry>,
+    new: &MitEntry,
+) -> Result<Option<Update>, StoreError> {
+    match ulog {
+        Some(_) => update_from_entry(current, new).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Append `update` to `ulog` under `held`; nothing when either is absent.
+pub fn log_held(
+    ulog: Option<&Ulog>,
+    held: Option<&UlogLock<'_>>,
+    mut update: Update,
+) -> Result<(), StoreError> {
+    match (ulog, held) {
+        (Some(ulog), Some(held)) => ulog.add_update_locked(held, &mut update),
+        _ => Ok(()),
+    }
+}
+
+/// Policy changes reinitialize the ulog, if configured, so replicas resync
+/// fully (`lib/kdb/kdb5.c:2441-2525`).
+pub fn reset_ulog(ulog: Option<&Ulog>) -> Result<(), StoreError> {
+    ulog.map_or(Ok(()), Ulog::init_header)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1948,6 +1989,46 @@ mod tests {
         let path = tmp("corrupt");
         std::fs::write(&path, [1u8; 64]).expect("write");
         assert!(Ulog::map(&path, 2).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Every backend write path builds the update this way: rejected with a
+    /// ulog before anything is stored, and not built at all without one.
+    #[test]
+    fn the_update_is_built_and_logged_only_with_a_ulog() {
+        let path = tmp("optional");
+        let log = Ulog::map(&path, 4).expect("map");
+        let good = mit_entry(b"alice");
+        let mut bad = good.clone();
+        bad.tl_data.retain(|t| t.kind != LAST_PWD_CHANGE);
+        bad.tl_data.push(TlData {
+            kind: LAST_PWD_CHANGE,
+            data: vec![1, 2, 3],
+        });
+
+        assert!(logged_update(None, None, &bad).expect("no ulog").is_none());
+        assert!(logged_update(Some(&log), None, &bad).is_err());
+        assert!(logged_update(Some(&log), Some(&good), &bad).is_err());
+
+        assert!(lock_ulog(None).expect("no ulog").is_none());
+        log_held(None, None, upd("alice")).expect("no ulog");
+        reset_ulog(None).expect("no ulog");
+
+        let update = logged_update(Some(&log), None, &good)
+            .expect("build")
+            .expect("ulog configured");
+        let sno = || log.header().expect("header").last_sno;
+        let start = sno();
+        let held = lock_ulog(Some(&log)).expect("lock");
+        assert!(held.is_some());
+        log_held(Some(&log), None, update.clone()).expect("unheld");
+        assert_eq!(sno(), start);
+        log_held(Some(&log), held.as_ref(), update).expect("log");
+        drop(held);
+        assert_eq!(sno(), start + 1);
+
+        reset_ulog(Some(&log)).expect("reset");
+        assert_eq!(sno(), 1);
         let _ = std::fs::remove_file(&path);
     }
 }
