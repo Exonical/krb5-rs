@@ -207,8 +207,10 @@ impl<S: PrincipalStore> Kdc<S> {
             return Err(KdcError::new(KDC_ERR_WRONG_REALM, "REFERRAL"));
         }
         if self.config.alias_requires_canonicalize
-            && client.name != *cname
-            && !(opts.contains(KdcOptions::CANONICALIZE) || cname.name_type == 10 || cert.is_some())
+            && client.name.name_string != cname.name_string
+            && !(opts.contains(KdcOptions::CANONICALIZE)
+                || cname.name_type == NameType::Enterprise as i32
+                || cert.is_some())
         {
             return Err(KdcError::new(
                 KDC_ERR_C_PRINCIPAL_UNKNOWN,
