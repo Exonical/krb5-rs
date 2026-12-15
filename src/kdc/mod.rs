@@ -58,7 +58,7 @@ use crate::profile::Profile;
 use chrono::{DateTime, Utc};
 
 #[cfg(feature = "tokio")]
-pub use otp::TokenType as OtpTokenType;
+pub use otp::{OtpVerifier, TokenType as OtpTokenType};
 #[cfg(unix)]
 pub use server::{remove_stale_socket, serve_unix_with};
 pub use server::{
@@ -162,6 +162,10 @@ pub struct KdcConfig {
     /// SPAKE groups the KDC permits (`[libdefaults] spake_preauth_groups`);
     /// empty, the MIT KDC default, disables SPAKE.
     pub spake_groups: Vec<crate::spake::Group>,
+    /// krb5-rs extension: refuse an AS-REQ for a local alias of the client
+    /// unless the client asked for canonicalization (or sent an enterprise
+    /// name). MIT issues the ticket to the alias instead. Default false.
+    pub alias_requires_canonicalize: bool,
     /// Optimistic challenge group (`[kdcdefaults] spake_preauth_kdc_challenge`).
     pub spake_challenge: Option<crate::spake::Group>,
     /// Auth indicators for SPAKE (`[realms] spake_preauth_indicator`).
@@ -202,6 +206,7 @@ impl KdcConfig {
             tgs_recheck_client: true,
             restrict_anonymous_to_tgt: false,
             spake_groups: Vec::new(),
+            alias_requires_canonicalize: false,
             spake_challenge: None,
             spake_indicators: Vec::new(),
             encrypted_challenge_indicator: None,
@@ -224,6 +229,7 @@ pub struct Kdc<S: PrincipalStore> {
     audit: Vec<Arc<dyn plugins::Audit>>,
     kdcauthdata: Vec<Arc<dyn plugins::KdcAuthdata>>,
     securid_sam2: Option<securid_sam2::SecuridSam2>,
+    otp_verifier: Option<Arc<dyn otp::OtpVerifier>>,
     lookaside: lookaside::Lookaside,
 }
 
@@ -246,6 +252,7 @@ pub struct KdcBuilder<S: PrincipalStore> {
     audit: Vec<Arc<dyn plugins::Audit>>,
     kdcauthdata: Vec<Arc<dyn plugins::KdcAuthdata>>,
     securid_sam2: Option<securid_sam2::SecuridSam2>,
+    otp_verifier: Option<Arc<dyn otp::OtpVerifier>>,
 }
 
 impl<S: PrincipalStore> KdcBuilder<S> {
@@ -299,6 +306,13 @@ impl<S: PrincipalStore> KdcBuilder<S> {
         self
     }
 
+    /// Validate `PA-OTP-REQUEST` values with `verifier` instead of RADIUS.
+    /// OTP still requires `otp_token_types`; their indicators are not used.
+    pub fn otp_verifier(mut self, verifier: Arc<dyn otp::OtpVerifier>) -> Self {
+        self.otp_verifier = Some(verifier);
+        self
+    }
+
     /// Finish.
     pub fn build(self) -> Kdc<S> {
         Kdc {
@@ -312,6 +326,7 @@ impl<S: PrincipalStore> KdcBuilder<S> {
             audit: self.audit,
             kdcauthdata: self.kdcauthdata,
             securid_sam2: self.securid_sam2,
+            otp_verifier: self.otp_verifier,
             lookaside: lookaside::Lookaside::default(),
         }
     }
@@ -372,6 +387,7 @@ impl<S: PrincipalStore> Kdc<S> {
             audit: Vec::new(),
             kdcauthdata: Vec::new(),
             securid_sam2: None,
+            otp_verifier: None,
         }
     }
 
