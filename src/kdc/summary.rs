@@ -5,7 +5,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::types::{AsReq, KdcReq, KrbErrorMsg, TgsReq};
+use crate::types::{AsRep, AsReq, KdcRep, KdcReq, KrbErrorMsg, TgsRep, TgsReq};
 
 const TAG_AS_REQ: u8 = 0x6A;
 const TAG_TGS_REQ: u8 = 0x6C;
@@ -84,9 +84,18 @@ pub struct RequestSummary {
     pub error_detail: Option<String>,
 }
 
-impl RequestSummary {
-    pub(crate) fn new(request: &[u8], reply: &[u8], transport: Transport) -> Self {
-        let decoded: Option<(RequestKind, KdcReq)> = match request.first() {
+/// The logged fields of a request: its kind, client, server and enctypes.
+pub(crate) struct RequestFields {
+    kind: RequestKind,
+    client: Option<String>,
+    server: Option<String>,
+    etypes: Vec<i32>,
+}
+
+impl RequestFields {
+    /// Decode the fields from a DER request.
+    fn decode(request: &[u8]) -> Self {
+        let decoded = match request.first() {
             Some(&TAG_AS_REQ) => rasn::der::decode::<AsReq>(request)
                 .ok()
                 .map(|r| (RequestKind::As, r.0)),
@@ -95,67 +104,150 @@ impl RequestSummary {
                 .map(|r| (RequestKind::Tgs, r.0)),
             _ => None,
         };
-        let (kind, mut client, server, etypes) = match &decoded {
-            Some((kind, req)) => {
-                let realm = String::from_utf8_lossy(req.req_body.realm.as_bytes()).to_string();
-                (
-                    *kind,
-                    req.req_body.cname.as_ref().map(|c| format!("{c}@{realm}")),
-                    req.req_body.sname.as_ref().map(|s| format!("{s}@{realm}")),
-                    req.req_body.etype.clone(),
-                )
-            }
-            None => (RequestKind::Unknown, None, None, Vec::new()),
-        };
+        match decoded {
+            Some((kind, req)) => Self::new(kind, &req),
+            None => Self::unknown(),
+        }
+    }
 
-        let mut reply_etype = None;
-        let mut ticket_etype = None;
-        let outcome = match reply.first() {
-            Some(&TAG_AS_REP) | Some(&TAG_TGS_REP) => {
-                let rep = if reply[0] == TAG_AS_REP {
-                    rasn::der::decode::<crate::types::AsRep>(reply)
-                        .ok()
-                        .map(|r| r.0)
-                } else {
-                    rasn::der::decode::<crate::types::TgsRep>(reply)
-                        .ok()
-                        .map(|r| r.0)
-                };
-                if let Some(rep) = rep {
-                    client = Some(format!(
-                        "{}@{}",
-                        rep.cname,
-                        String::from_utf8_lossy(rep.crealm.as_bytes())
-                    ));
-                    reply_etype = Some(rep.enc_part.etype);
-                    ticket_etype = Some(rep.ticket.enc_part.etype);
-                }
-                Outcome::Issued
-            }
-            Some(&TAG_KRB_ERROR) => match rasn::der::decode::<KrbErrorMsg>(reply) {
-                Ok(e) => {
-                    if client.is_none() {
-                        if let (Some(n), Some(r)) = (&e.cname, &e.crealm) {
-                            client = Some(format!("{n}@{}", String::from_utf8_lossy(r.as_bytes())));
-                        }
-                    }
-                    Outcome::Error {
-                        code: e.error_code,
-                        status: e
-                            .e_text
-                            .map(|t| String::from_utf8_lossy(t.as_bytes()).to_string()),
-                    }
-                }
-                Err(_) => Outcome::Error {
-                    code: -1,
-                    status: None,
-                },
-            },
-            _ => Outcome::Error {
+    /// The fields of an already-decoded request.
+    pub(crate) fn new(kind: RequestKind, req: &KdcReq) -> Self {
+        let realm = String::from_utf8_lossy(req.req_body.realm.as_bytes()).to_string();
+        Self {
+            kind,
+            client: req.req_body.cname.as_ref().map(|c| format!("{c}@{realm}")),
+            server: req.req_body.sname.as_ref().map(|s| format!("{s}@{realm}")),
+            etypes: req.req_body.etype.clone(),
+        }
+    }
+
+    /// A request that isn't a decodable AS-REQ or TGS-REQ.
+    pub(crate) fn unknown() -> Self {
+        Self {
+            kind: RequestKind::Unknown,
+            client: None,
+            server: None,
+            etypes: Vec::new(),
+        }
+    }
+}
+
+/// The logged fields of a reply: the outcome, the client it names and,
+/// for an issued ticket, the reply and ticket enctypes.
+#[derive(Debug, Clone)]
+pub(crate) struct ReplyFields {
+    outcome: Outcome,
+    client: Option<String>,
+    etypes: Option<(i32, i32)>,
+}
+
+impl ReplyFields {
+    /// Decode the fields from a DER reply.
+    fn decode(reply: &[u8]) -> Self {
+        let unknown = Self {
+            outcome: Outcome::Error {
                 code: -1,
                 status: None,
             },
+            client: None,
+            etypes: None,
         };
+        match reply.first() {
+            Some(&TAG_AS_REP) | Some(&TAG_TGS_REP) => {
+                let rep = if reply[0] == TAG_AS_REP {
+                    rasn::der::decode::<AsRep>(reply).ok().map(|r| r.0)
+                } else {
+                    rasn::der::decode::<TgsRep>(reply).ok().map(|r| r.0)
+                };
+                rep.map_or(
+                    Self {
+                        outcome: Outcome::Issued,
+                        client: None,
+                        etypes: None,
+                    },
+                    |rep| Self::issued(&rep),
+                )
+            }
+            Some(&TAG_KRB_ERROR) => {
+                rasn::der::decode::<KrbErrorMsg>(reply).map_or(unknown, |e| Self::error(&e))
+            }
+            _ => unknown,
+        }
+    }
+
+    /// The fields of an AS-REP or TGS-REP.
+    pub(crate) fn issued(rep: &KdcRep) -> Self {
+        Self {
+            outcome: Outcome::Issued,
+            client: Some(format!(
+                "{}@{}",
+                rep.cname,
+                String::from_utf8_lossy(rep.crealm.as_bytes())
+            )),
+            etypes: Some((rep.enc_part.etype, rep.ticket.enc_part.etype)),
+        }
+    }
+
+    /// The fields of a KRB-ERROR.
+    pub(crate) fn error(e: &KrbErrorMsg) -> Self {
+        let client = match (&e.cname, &e.crealm) {
+            (Some(n), Some(r)) => Some(format!("{n}@{}", String::from_utf8_lossy(r.as_bytes()))),
+            _ => None,
+        };
+        Self {
+            outcome: Outcome::Error {
+                code: e.error_code,
+                status: e
+                    .e_text
+                    .as_ref()
+                    .map(|t| String::from_utf8_lossy(t.as_bytes()).to_string()),
+            },
+            client,
+            etypes: None,
+        }
+    }
+}
+
+impl RequestSummary {
+    pub(crate) fn new(request: &[u8], reply: &[u8], transport: Transport) -> Self {
+        Self::from_fields(
+            RequestFields::decode(request),
+            ReplyFields::decode(reply),
+            transport,
+        )
+    }
+
+    /// A summary from fields captured while the request was processed;
+    /// `reply` is decoded from `reply_der` when not captured.
+    pub(crate) fn from_parts(
+        request: RequestFields,
+        reply: Option<ReplyFields>,
+        reply_der: &[u8],
+        transport: Transport,
+    ) -> Self {
+        let reply = reply.unwrap_or_else(|| ReplyFields::decode(reply_der));
+        Self::from_fields(request, reply, transport)
+    }
+
+    fn from_fields(request: RequestFields, reply: ReplyFields, transport: Transport) -> Self {
+        let RequestFields {
+            kind,
+            client,
+            server,
+            etypes,
+        } = request;
+        let ReplyFields {
+            outcome,
+            client: reply_client,
+            etypes: reply_etypes,
+        } = reply;
+        // An issued reply names the client (TGS-REQs carry it only inside
+        // the ticket); an error's client only fills in a missing one.
+        let client = match outcome {
+            Outcome::Issued => reply_client.or(client),
+            Outcome::Error { .. } => client.or(reply_client),
+        };
+        let (reply_etype, ticket_etype) = reply_etypes.unzip();
 
         let gate_rejected = match &outcome {
             Outcome::Error { code, status } => {
@@ -344,6 +436,36 @@ mod tests {
         Kdc::new(KdcConfig::new(REALM), store())
     }
 
+    /// [`Kdc::handle_summarized`], checking the captured summary against
+    /// one decoded from the request and reply.
+    async fn summarize<S: crate::kdc::PrincipalStore>(
+        kdc: &Kdc<S>,
+        request: &[u8],
+        transport: Transport,
+    ) -> (Vec<u8>, RequestSummary) {
+        let (reply, s) = kdc.handle_summarized(request, transport).await;
+        let decoded = RequestSummary::new(request, &reply, transport);
+        assert_eq!(
+            (&s.kind, &s.client, &s.server, &s.etypes, &s.outcome),
+            (
+                &decoded.kind,
+                &decoded.client,
+                &decoded.server,
+                &decoded.etypes,
+                &decoded.outcome
+            )
+        );
+        assert_eq!(
+            (s.reply_etype, s.ticket_etype, s.gate_rejected),
+            (
+                decoded.reply_etype,
+                decoded.ticket_etype,
+                decoded.gate_rejected
+            )
+        );
+        (reply, s)
+    }
+
     struct DenyClient;
 
     impl ConsistencyGate for DenyClient {
@@ -369,7 +491,7 @@ mod tests {
         let StepResult::SendToKdc { data, .. } = ex.step(&[]).expect("step") else {
             panic!("expected a request");
         };
-        let (_, s) = kdc.handle_summarized(&data, Transport::Udp).await;
+        let (_, s) = summarize(&kdc, &data, Transport::Udp).await;
         assert_eq!(s.kind, RequestKind::As);
         assert_eq!(s.client.as_deref(), Some("alice@R"));
         assert_eq!(s.server.as_deref(), Some("krbtgt/R@R"));
@@ -393,7 +515,7 @@ mod tests {
     async fn error_detail_records_the_cause_without_changing_the_reply() {
         let kdc = kdc();
         let data = [TAG_AS_REQ, 0x03, 0x30, 0x01, 0x00];
-        let (reply, s) = kdc.handle_summarized(&data, Transport::Tcp).await;
+        let (reply, s) = summarize(&kdc, &data, Transport::Tcp).await;
         assert!(matches!(
             &s.outcome,
             Outcome::Error { status: Some(status), .. } if status == "ASN1_DECODE"
@@ -442,7 +564,7 @@ mod tests {
         loop {
             match exchange.step(&input).expect("AS step") {
                 StepResult::SendToKdc { data, .. } | StepResult::RetryTcp { data, .. } => {
-                    let (reply, summary) = kdc.handle_summarized(&data, Transport::Tcp).await;
+                    let (reply, summary) = summarize(&kdc, &data, Transport::Tcp).await;
                     if let Outcome::Error {
                         code: crate::types::error_codes::KDC_ERR_CLIENT_REVOKED,
                         status: Some(status),
@@ -471,7 +593,7 @@ mod tests {
         while let StepResult::SendToKdc { data, .. } | StepResult::RetryTcp { data, .. } =
             ex.step(&input).expect("step")
         {
-            let (reply, s) = kdc.handle_summarized(&data, Transport::Tcp).await;
+            let (reply, s) = summarize(&kdc, &data, Transport::Tcp).await;
             input = reply;
             last = Some(s);
         }
@@ -494,7 +616,7 @@ mod tests {
         while let TgsStepResult::SendToKdc { data, .. } | TgsStepResult::RetryTcp { data, .. } =
             tgs.step(&input).expect("step")
         {
-            let (reply, s) = kdc.handle_summarized(&data, Transport::Udp).await;
+            let (reply, s) = summarize(&kdc, &data, Transport::Udp).await;
             input = reply;
             last = Some(s);
         }
@@ -506,8 +628,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn too_big_udp_reply_is_summarized_as_the_replacement_error() {
+        let mut config = KdcConfig::new(REALM);
+        config.max_dgram_reply_size = 16;
+        let kdc = Kdc::new(config, store());
+        let mut ex = AsExchange::new(
+            AsExchangeConfig::new(PrincipalName::new_principal("alice"), REALM),
+            "pw",
+        );
+        let StepResult::SendToKdc { data, .. } = ex.step(&[]).expect("step") else {
+            panic!("expected a request");
+        };
+        let (_, s) = summarize(&kdc, &data, Transport::Udp).await;
+        assert_eq!(
+            s.outcome,
+            Outcome::Error {
+                code: crate::types::error_codes::KRB_ERR_RESPONSE_TOO_BIG,
+                status: None
+            }
+        );
+        assert_eq!(s.client.as_deref(), Some("alice@R"));
+    }
+
+    #[tokio::test]
     async fn garbage_is_an_unknown_request_error() {
-        let (reply, s) = kdc().handle_summarized(&[1, 2, 3], Transport::Udp).await;
+        let (reply, s) = summarize(&kdc(), &[1, 2, 3], Transport::Udp).await;
         assert!(!reply.is_empty());
         assert_eq!(s.kind, RequestKind::Unknown);
         assert_eq!(

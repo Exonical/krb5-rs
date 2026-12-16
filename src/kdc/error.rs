@@ -136,6 +136,8 @@ pub(crate) struct ErrorContext {
     pub audit_s4u_user: Option<(PrincipalName, String)>,
     /// The stage `kdc_audit.c` reports a failure at.
     pub audit_stage: crate::kdc::plugins::AuditStage,
+    /// The request log's fields of the encoded AS-REP or TGS-REP.
+    pub issued_reply: Option<super::summary::ReplyFields>,
 }
 
 /// A failure bundled with the context for its KRB-ERROR.
@@ -166,6 +168,16 @@ pub(crate) fn krbtgt_name(realm: &str) -> Result<PrincipalName, KdcError> {
 /// (fast_util.c:364-424) and, if requested, the client is hidden
 /// (do_as_req.c:831-832, do_tgs_req.c:235-236).
 pub(crate) fn build_krb_error(err: &KdcError, ctx: &ErrorContext, now: DateTime<Utc>) -> Vec<u8> {
+    build_krb_error_logged(err, ctx, now).0
+}
+
+/// [`build_krb_error`], plus the request log's fields of the KRB-ERROR
+/// (`None` when it can't be encoded and no reply is sent).
+pub(crate) fn build_krb_error_logged(
+    err: &KdcError,
+    ctx: &ErrorContext,
+    now: DateTime<Utc>,
+) -> (Vec<u8>, Option<super::summary::ReplyFields>) {
     let fallback = |s: &str| GeneralString::from_bytes(s.as_bytes()).unwrap_or_default();
     let make = |crealm: Option<&str>, cname: Option<&PrincipalName>, e_data: Option<Vec<u8>>| {
         let (stime, susec) = KrbErrorMsg::server_time(now);
@@ -214,10 +226,14 @@ pub(crate) fn build_krb_error(err: &KdcError, ctx: &ErrorContext, now: DateTime<
     if err.typed_e_data && ctx.fast.as_ref().is_none_or(|s| s.armor_key.is_none()) {
         e_data = err.e_data.as_deref().and_then(typed_data_from_method_data);
     }
-    rasn::der::encode(&make(crealm.as_deref(), cname.as_ref(), e_data)).unwrap_or_else(|e| {
-        tracing::warn!(code = err.code, detail = %e, "cannot encode KRB-ERROR, sending no reply");
-        Vec::new()
-    })
+    let msg = make(crealm.as_deref(), cname.as_ref(), e_data);
+    match rasn::der::encode(&msg) {
+        Ok(der) => (der, Some(super::summary::ReplyFields::error(&msg))),
+        Err(e) => {
+            tracing::warn!(code = err.code, detail = %e, "cannot encode KRB-ERROR, sending no reply");
+            (Vec::new(), None)
+        }
+    }
 }
 
 /// TYPED-DATA element: `{ data-type [0], data-value [1] }`.
@@ -280,6 +296,7 @@ mod tests {
             audit_second: None,
             audit_s4u_user: None,
             audit_stage: crate::kdc::plugins::AuditStage::AuthnReqCl,
+            issued_reply: None,
         };
         let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 731_854_900).expect("time");
         let der = build_krb_error(&KdcError::new(6, "X"), &ctx, now);
@@ -322,6 +339,7 @@ mod tests {
             audit_second: None,
             audit_s4u_user: None,
             audit_stage: crate::kdc::plugins::AuditStage::AuthnReqCl,
+            issued_reply: None,
         };
         let now = Utc::now();
         let plain = KdcError::generic("HANDLE_AUTHDATA");
@@ -347,6 +365,7 @@ mod tests {
             audit_second: None,
             audit_s4u_user: None,
             audit_stage: crate::kdc::plugins::AuditStage::AuthnReqCl,
+            issued_reply: None,
         };
         let der = build_krb_error(&KdcError::new(6, "CLIENT_NOT_FOUND"), &ctx, Utc::now());
         let got: KrbErrorMsg = rasn::der::decode(&der).expect("decode");
