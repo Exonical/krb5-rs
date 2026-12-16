@@ -786,7 +786,8 @@ impl FileStore {
             records,
             policies,
         };
-        self.checked_at.store(checked, Ordering::Release);
+        self.checked_at
+            .store(self.since_epoch().saturating_add(1), Ordering::Release);
         Ok(())
     }
 
