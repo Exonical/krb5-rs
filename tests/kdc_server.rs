@@ -316,3 +316,44 @@ fn remove_stale_socket_spares_regular_files() {
     krb5_rs::kdc::remove_stale_socket(&sock);
     assert!(!sock.exists());
 }
+
+/// Answers each request only once a second one is being handled too.
+struct NeedsTwoInFlight(tokio::sync::Barrier);
+
+impl krb5_rs::kdc::KdcService for NeedsTwoInFlight {
+    async fn handle_summarized_from(
+        &self,
+        request: &[u8],
+        _transport: krb5_rs::kdc::Transport,
+        _peer: Option<std::net::SocketAddr>,
+    ) -> (Vec<u8>, Option<krb5_rs::kdc::RequestSummary>) {
+        self.0.wait().await;
+        (request.to_vec(), None)
+    }
+
+    fn bare_error(&self, _code: i32, _now: chrono::DateTime<chrono::Utc>) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn udp_requests_are_handled_concurrently() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    let addr = socket.local_addr().expect("addr");
+    let kdc = Arc::new(NeedsTwoInFlight(tokio::sync::Barrier::new(2)));
+    tokio::spawn(serve_udp(kdc, socket));
+    let (a, b) = (
+        UdpSocket::bind("127.0.0.1:0").await.expect("bind"),
+        UdpSocket::bind("127.0.0.1:0").await.expect("bind"),
+    );
+    a.send_to(b"one", addr).await.expect("send");
+    b.send_to(b"two", addr).await.expect("send");
+    let mut buf = [0u8; 16];
+    for (sock, want) in [(&a, &b"one"[..]), (&b, &b"two"[..])] {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), sock.recv(&mut buf))
+            .await
+            .expect("both requests answered")
+            .expect("recv");
+        assert_eq!(&buf[..n], want);
+    }
+}
