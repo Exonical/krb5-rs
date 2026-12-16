@@ -61,7 +61,7 @@ impl Attrs {
         })
     }
 
-    fn time(&self, name: &str) -> Result<Option<u32>, StoreError> {
+    pub(crate) fn time(&self, name: &str) -> Result<Option<u32>, StoreError> {
         self.first(name).map(epoch_time).transpose()
     }
 }
