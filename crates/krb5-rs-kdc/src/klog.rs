@@ -5,8 +5,9 @@
 
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use krb5_rs::profile::Profile;
@@ -18,6 +19,9 @@ use tracing_subscriber::EnvFilter;
 
 /// `KRB5_KLOG_MAX_ERRMSG_SIZE`: a line, with its header, is cut to this.
 const MAX_LINE: usize = 2047;
+
+/// Lines queued for the writer thread before `log` waits for room.
+const QUEUE: usize = 1024;
 
 const LOG_ERR: u8 = 3;
 const LOG_WARNING: u8 = 4;
@@ -115,14 +119,155 @@ enum Dest {
     /// A `FILE` entry; `None` once a reopen failed.
     File {
         path: PathBuf,
-        file: Option<File>,
+        file: Option<BufWriter<File>>,
     },
     Stderr,
     Device {
         name: String,
-        file: File,
+        file: BufWriter<File>,
     },
     Syslog,
+}
+
+enum Msg {
+    /// A formatted line; `header` is where the message starts.
+    Line {
+        priority: u8,
+        line: String,
+        header: usize,
+    },
+    Reopen,
+    /// Acknowledged once every earlier line is written and flushed.
+    Flush(SyncSender<()>),
+}
+
+/// The destinations, owned by the writer thread.
+struct Writer {
+    whoami: String,
+    debug: bool,
+    facility: u8,
+    dests: Vec<Dest>,
+    syslog: Box<dyn SyslogSink>,
+    stderr: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl Writer {
+    fn write(&mut self, priority: u8, line: &str, header: usize) {
+        let body = line.get(header..).unwrap_or("");
+        for d in self.dests.iter_mut() {
+            if priority == LOG_DEBUG && !self.debug && !matches!(d, Dest::Syslog) {
+                continue;
+            }
+            match d {
+                Dest::File { path, file } => {
+                    if let Some(f) = file {
+                        if f.write_all(line.as_bytes())
+                            .and_then(|()| f.write_all(b"\n"))
+                            .is_err()
+                        {
+                            (self.stderr)(&format!(
+                                "{}: error writing to {}\n",
+                                self.whoami,
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+                Dest::Stderr => (self.stderr)(&format!("{line}\n")),
+                Dest::Device { name, file } => {
+                    if file
+                        .write_all(line.as_bytes())
+                        .and_then(|()| file.write_all(b"\r\n"))
+                        .is_err()
+                    {
+                        (self.stderr)(&format!(
+                            "{}: error writing to {name} device\n",
+                            self.whoami
+                        ));
+                    }
+                }
+                Dest::Syslog => self
+                    .syslog
+                    .send(self.facility | priority, &self.whoami, body),
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        for d in self.dests.iter_mut() {
+            match d {
+                Dest::File {
+                    path,
+                    file: Some(f),
+                } => {
+                    if f.flush().is_err() {
+                        (self.stderr)(&format!(
+                            "{}: error writing to {}\n",
+                            self.whoami,
+                            path.display()
+                        ));
+                    }
+                }
+                Dest::Device { name, file } => {
+                    if file.flush().is_err() {
+                        (self.stderr)(&format!(
+                            "{}: error writing to {name} device\n",
+                            self.whoami
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn reopen(&mut self) {
+        self.flush();
+        for d in self.dests.iter_mut() {
+            if let Dest::File { path, file } = d {
+                *file = None;
+                match open_file(path, true) {
+                    Ok(f) => *file = Some(BufWriter::new(f)),
+                    Err(e) => {
+                        (self.stderr)(&format!("Couldn't open log file {}: {e}\n", path.display()))
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Line {
+                priority,
+                line,
+                header,
+            } => self.write(priority, &line, header),
+            Msg::Reopen => self.reopen(),
+            Msg::Flush(ack) => {
+                self.flush();
+                let _ = ack.send(());
+            }
+        }
+    }
+
+    /// Write every queued message, flushing once per drained batch.
+    fn run(mut self, rx: Receiver<Msg>) {
+        while let Ok(msg) = rx.recv() {
+            self.handle(msg);
+            while let Ok(msg) = rx.try_recv() {
+                self.handle(msg);
+            }
+            self.flush();
+        }
+    }
+}
+
+/// How `Klog` reaches its `Writer`.
+enum Sink {
+    Thread(SyncSender<Msg>),
+    /// Used only when the writer thread could not be started.
+    Inline(Mutex<Writer>),
 }
 
 /// Where a syslog message goes; replaced in tests.
@@ -134,11 +279,9 @@ pub trait SyslogSink: Send + Sync {
 pub struct Klog {
     whoami: String,
     hostname: String,
-    debug: bool,
-    facility: u8,
-    dests: Mutex<Vec<Dest>>,
-    syslog: Box<dyn SyslogSink>,
-    stderr: Box<dyn Fn(&str) + Send + Sync>,
+    /// Whether debug messages reach any destination.
+    wants_debug: bool,
+    sink: Sink,
 }
 
 /// The values of `[logging] name`, from every profile in order, as
@@ -218,7 +361,7 @@ impl Klog {
                 Some(Spec::File { path, append }) => match open_file(&path, append) {
                     Ok(file) => Some(Dest::File {
                         path,
-                        file: Some(file),
+                        file: Some(BufWriter::new(file)),
                     }),
                     Err(e) => {
                         stderr(&format!("Couldn't open log file {}: {e}\n", path.display()));
@@ -236,7 +379,7 @@ impl Klog {
                     .ok()
                     .map(|file| Dest::Device {
                         name: "console".into(),
-                        file,
+                        file: BufWriter::new(file),
                     }),
                 Some(Spec::Device(path)) => OpenOptions::new()
                     .write(true)
@@ -246,7 +389,7 @@ impl Klog {
                     .ok()
                     .map(|file| Dest::Device {
                         name: path.display().to_string(),
-                        file,
+                        file: BufWriter::new(file),
                     }),
                 None => None,
             };
@@ -262,28 +405,75 @@ impl Klog {
             facility = LOG_AUTH;
             dests.push(Dest::Syslog);
         }
+        let wants_debug = debug || dests.iter().any(|d| matches!(d, Dest::Syslog));
+        let writer = Writer {
+            whoami: whoami.to_string(),
+            debug,
+            facility,
+            dests,
+            syslog,
+            stderr,
+        };
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        // The writer is moved into the thread only once it has started.
+        let slot = Arc::new(Mutex::new(Some(writer)));
+        let theirs = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .name("klog".into())
+            .spawn(move || {
+                let w = theirs.lock().ok().and_then(|mut w| w.take());
+                if let Some(w) = w {
+                    w.run(rx);
+                }
+            })
+            .is_ok();
+        // A failed spawn dropped the closure, so the writer is still here.
+        let inline = if spawned {
+            None
+        } else {
+            slot.lock().ok().and_then(|mut w| w.take())
+        };
+        let sink = match inline {
+            Some(w) => Sink::Inline(Mutex::new(w)),
+            None => Sink::Thread(tx),
+        };
         Klog {
             whoami: whoami.to_string(),
             hostname: hostname(),
-            debug,
-            facility,
-            dests: Mutex::new(dests),
-            syslog,
-            stderr,
+            wants_debug,
+            sink,
         }
     }
 
     /// Whether debug messages reach any destination.
     pub fn wants_debug(&self) -> bool {
-        self.debug
-            || self
-                .dests
-                .lock()
-                .map(|d| d.iter().any(|d| matches!(d, Dest::Syslog)))
-                .unwrap_or(false)
+        self.wants_debug
     }
 
-    /// `krb5_klog_syslog(priority, msg)`.
+    fn send(&self, msg: Msg) {
+        match &self.sink {
+            Sink::Thread(tx) => {
+                let _ = tx.send(msg);
+            }
+            Sink::Inline(w) => {
+                if let Ok(mut w) = w.lock() {
+                    w.handle(msg);
+                    w.flush();
+                }
+            }
+        }
+    }
+
+    /// Wait until every line logged so far is written and flushed.
+    pub fn flush(&self) {
+        let (ack, done) = mpsc::sync_channel(1);
+        self.send(Msg::Flush(ack));
+        let _ = done.recv();
+    }
+
+    /// `krb5_klog_syslog(priority, msg)`. The line is formatted here and
+    /// written by the writer thread, in order; notices and anything more
+    /// severe are waited for, so they are on disk before a daemon exits.
     pub fn log(&self, priority: u8, msg: &str) {
         let sev = match priority {
             0 => "EMERGENCY",
@@ -312,62 +502,20 @@ impl Klog {
             }
             line.truncate(end);
         }
-        let body = line.get(header..).unwrap_or("");
-        let Ok(mut dests) = self.dests.lock() else {
-            return;
-        };
-        for d in dests.iter_mut() {
-            if priority == LOG_DEBUG && !self.debug && !matches!(d, Dest::Syslog) {
-                continue;
-            }
-            match d {
-                Dest::File { path, file } => {
-                    if let Some(f) = file {
-                        if writeln!(f, "{line}").and_then(|()| f.flush()).is_err() {
-                            (self.stderr)(&format!(
-                                "{}: error writing to {}\n",
-                                self.whoami,
-                                path.display()
-                            ));
-                        }
-                    }
-                }
-                Dest::Stderr => (self.stderr)(&format!("{line}\n")),
-                Dest::Device { name, file } => {
-                    if write!(file, "{line}\r\n")
-                        .and_then(|()| file.flush())
-                        .is_err()
-                    {
-                        (self.stderr)(&format!(
-                            "{}: error writing to {name} device\n",
-                            self.whoami
-                        ));
-                    }
-                }
-                Dest::Syslog => self
-                    .syslog
-                    .send(self.facility | priority, &self.whoami, body),
-            }
+        self.send(Msg::Line {
+            priority,
+            line,
+            header,
+        });
+        if priority <= LOG_NOTICE {
+            self.flush();
         }
     }
 
     /// `krb5_klog_reopen`: reopen every `FILE` entry for appending, as on
-    /// SIGHUP.
+    /// SIGHUP. Lines logged after this go to the reopened files.
     pub fn reopen(&self) {
-        let Ok(mut dests) = self.dests.lock() else {
-            return;
-        };
-        for d in dests.iter_mut() {
-            if let Dest::File { path, file } = d {
-                *file = None;
-                match open_file(path, true) {
-                    Ok(f) => *file = Some(f),
-                    Err(e) => {
-                        (self.stderr)(&format!("Couldn't open log file {}: {e}\n", path.display()))
-                    }
-                }
-            }
-        }
+        self.send(Msg::Reopen);
     }
 }
 
@@ -593,6 +741,7 @@ mod tests {
         );
         let (k, sys, _) = klog(&conf, "kdc");
         k.log(LOG_INFO, "hello");
+        k.flush();
         let a = std::fs::read_to_string(&a).unwrap();
         assert!(a.starts_with("old line one\n"), "{a}");
         assert!(a.contains("(info): hello\n"), "{a}");
@@ -627,6 +776,7 @@ mod tests {
     fn no_entries_or_only_bad_ones_fall_back_to_syslog_auth() {
         let (k, sys, err) = klog("[libdefaults]\n x = 1\n", "kdc");
         k.log(LOG_INFO, "m");
+        k.flush();
         assert_eq!(*sys.0.lock().unwrap(), ["<38>kdc-test: m"]);
         assert!(err.0.lock().unwrap().is_empty());
 
@@ -649,6 +799,7 @@ mod tests {
             "kdc",
         );
         k.log(LOG_INFO, "m");
+        k.flush();
         assert_eq!(*sys.0.lock().unwrap(), ["<30>kdc-test: m"]);
         let err = err.0.lock().unwrap();
         assert_eq!(err.len(), 1);
@@ -661,6 +812,7 @@ mod tests {
         let (k, sys, err) = klog(conf, "kdc");
         assert!(k.wants_debug());
         k.log(LOG_DEBUG, "d");
+        k.flush();
         assert_eq!(sys.0.lock().unwrap().len(), 1);
         assert!(err.0.lock().unwrap().is_empty());
 
@@ -670,6 +822,7 @@ mod tests {
         let (k, _, err) = klog("[logging]\n debug = true\n kdc = STDERR\n", "kdc");
         assert!(k.wants_debug());
         k.log(LOG_DEBUG, "d");
+        k.flush();
         assert!(err.0.lock().unwrap()[0].contains("(debug): d"));
     }
 
@@ -685,14 +838,35 @@ mod tests {
         );
         let (k, _, _) = klog(&conf, "kdc");
         k.log(LOG_INFO, "one");
+        k.flush();
         assert!(std::fs::read_to_string(&dev)
             .unwrap()
             .ends_with("(info): one\r\n"));
         std::fs::rename(&file, dir.path().join("f.log.1")).unwrap();
         k.reopen();
         k.log(LOG_INFO, "two");
+        k.flush();
         let f = std::fs::read_to_string(&file).unwrap();
         assert!(f.contains("(info): two\n") && !f.contains("one"), "{f}");
+    }
+
+    #[test]
+    fn queued_lines_keep_their_order_and_notices_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.log");
+        let conf = format!("[logging]\n kdc = FILE:{}\n", file.display());
+        let (k, _, _) = klog(&conf, "kdc");
+        for i in 0..3 * QUEUE {
+            k.log(LOG_INFO, &format!("line {i}"));
+        }
+        k.log(LOG_NOTICE, "last");
+        let f = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<&str> = f.lines().collect();
+        assert_eq!(lines.len(), 3 * QUEUE + 1);
+        for (i, l) in lines[..3 * QUEUE].iter().enumerate() {
+            assert!(l.ends_with(&format!("(info): line {i}")), "{l}");
+        }
+        assert!(lines[3 * QUEUE].ends_with("(Notice): last"));
     }
 
     #[test]
