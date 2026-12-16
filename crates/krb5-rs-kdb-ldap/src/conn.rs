@@ -1,12 +1,12 @@
 //! LDAP connections (`krb5_ldap_db_init`, kdb_ldap_conn.c:40-260) and the
 //! handle pool (ldap_handle.c).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use krb5_rs::kdc::{StoreError, StoreErrorKind};
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::config::{read_password, LdapConfig};
 
@@ -168,9 +168,7 @@ impl Handle<'_> {
 impl Drop for Handle<'_> {
     fn drop(&mut self) {
         if let Some(ldap) = self.ldap.take() {
-            if let Ok(mut idle) = self.pool.idle.try_lock() {
-                idle.push(ldap);
-            }
+            self.pool.idle().push(ldap);
         }
     }
 }
@@ -186,8 +184,13 @@ impl Pool {
             slots: Arc::new(Semaphore::new(cfg.max_server_conns as usize)),
         };
         let first = pool.dial().await?;
-        pool.idle.lock().await.push(first);
+        pool.idle().push(first);
         Ok(pool)
+    }
+
+    /// The idle list; only held for a push or pop, never across an await.
+    fn idle(&self) -> MutexGuard<'_, Vec<Ldap>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn dial(&self) -> Result<Ldap, StoreError> {
@@ -208,7 +211,7 @@ impl Pool {
             .acquire()
             .await
             .map_err(|e| access(e.to_string()))?;
-        let idle = self.idle.lock().await.pop();
+        let idle = self.idle().pop();
         let ldap = match idle {
             Some(mut l) => {
                 if l.is_closed() {
