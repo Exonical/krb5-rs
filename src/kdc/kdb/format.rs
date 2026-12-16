@@ -11,7 +11,7 @@ pub(super) const MAGIC: &[u8; 8] = b"KRB5RSDB";
 pub(super) const VERSION: u32 = 1;
 
 /// `KdbFile ::= SEQUENCE { version, realm, principals }`.
-#[derive(AsnType, Encode, Decode, Debug, Clone)]
+#[derive(AsnType, Encode, Decode, Debug, Clone, PartialEq)]
 pub(super) struct KdbFile {
     #[rasn(tag(explicit(context, 0)))]
     pub version: u32,
@@ -30,7 +30,7 @@ pub(super) struct KdbFile {
 }
 
 /// One policy (MIT `osa_policy_ent_rec`).
-#[derive(AsnType, Encode, Decode, Debug, Clone)]
+#[derive(AsnType, Encode, Decode, Debug, Clone, PartialEq)]
 pub(super) struct KdbPolicy {
     #[rasn(tag(explicit(context, 0)))]
     pub name: GeneralString,
@@ -66,7 +66,7 @@ pub(super) struct KdbPolicy {
 }
 
 /// One principal record; lifetimes are in seconds.
-#[derive(AsnType, Encode, Decode, Debug, Clone)]
+#[derive(AsnType, Encode, Decode, Debug, Clone, PartialEq)]
 pub(super) struct KdbPrincipal {
     #[rasn(tag(explicit(context, 0)))]
     pub name: PrincipalName,
@@ -114,7 +114,7 @@ pub(super) struct KdbPrincipal {
 }
 
 /// One MIT `krb5_tl_data`.
-#[derive(AsnType, Encode, Decode, Debug, Clone)]
+#[derive(AsnType, Encode, Decode, Debug, Clone, PartialEq)]
 pub(super) struct KdbTlData {
     #[rasn(tag(explicit(context, 0)))]
     pub kind: u16,
@@ -123,7 +123,7 @@ pub(super) struct KdbTlData {
 }
 
 /// One master-key-encrypted long-term key (MIT `krb5_key_data`).
-#[derive(AsnType, Encode, Decode, Debug, Clone)]
+#[derive(AsnType, Encode, Decode, Debug, Clone, PartialEq)]
 pub(super) struct KdbKey {
     #[rasn(tag(explicit(context, 0)))]
     pub kvno: u32,
