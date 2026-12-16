@@ -246,7 +246,15 @@ async fn kldap_against_openldap() {
         entry.keys[0].key.key_bytes()
     );
 
-    assert_eq!(admin.list_principals().await.expect("list").len(), 3);
+    let listed: Vec<_> = admin
+        .list_principals()
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|r| (r.entry.name, r.entry.realm))
+        .collect();
+    assert_eq!(listed.len(), 3);
+    assert_eq!(admin.list_principal_names().await.expect("names"), listed);
     assert!(AdminStore::delete_policy(&admin, "p1").await.is_err());
     assert!(AdminStore::delete_principal(&admin, &alice, REALM)
         .await

@@ -193,6 +193,23 @@ fn principal_sql_at(at: &str, filter: &str) -> String {
     )
 }
 
+/// Names-only counterpart of [`principal_sql`]: `realm, name, name_type`
+/// of the live principals matching `filter`, in the same order.
+fn principal_names_of(rows: &[Row]) -> Result<Vec<(PrincipalName, String)>, StoreError> {
+    rows.iter()
+        .map(|row| {
+            let name_type = i32::try_from(row.get::<_, i64>(2))
+                .map_err(|_| StoreError::corrupt("name type out of range"))?;
+            Ok((
+                decode_principal_key(&row.get::<_, String>(1), name_type)?,
+                row.get(0),
+            ))
+        })
+        .collect()
+}
+
+const PRINCIPAL_NAMES_SQL: &str = "SELECT realm, name, name_type FROM principals";
+
 /// Group join rows (realm, name, ..., keys) into principals with versions.
 fn stored_principals(
     rows: &[Row],
@@ -792,6 +809,21 @@ impl CockroachStore {
                 Ok(raw)
             })
             .collect()
+    }
+
+    /// Every principal name of the realm, in [`CockroachStore::raw_entries`]
+    /// order, without reading keys or lockout state.
+    pub async fn principal_names(&self) -> Result<Vec<(PrincipalName, String)>, StoreError> {
+        let rows = self
+            .db
+            .rows(
+                &format!(
+                    "{PRINCIPAL_NAMES_SQL} WHERE realm = $1 AND deleted = false ORDER BY name"
+                ),
+                &[&self.realm],
+            )
+            .await?;
+        principal_names_of(&rows)
     }
 
     /// Read-modify-write one principal's raw MIT entry, as `kdb5_util`'s
@@ -1572,6 +1604,17 @@ impl AdminStore for CockroachStore {
             .collect();
         self.ensure_masters(&found).await?;
         found.into_iter().map(|sp| self.record_of(sp)).collect()
+    }
+
+    async fn list_principal_names(&self) -> Result<Vec<(PrincipalName, String)>, StoreError> {
+        let rows = self
+            .db
+            .rows(
+                &format!("{PRINCIPAL_NAMES_SQL} WHERE deleted = false ORDER BY realm, name"),
+                &[],
+            )
+            .await?;
+        principal_names_of(&rows)
     }
 
     async fn get_policy(&self, name: &str) -> Result<Option<Policy>, StoreError> {

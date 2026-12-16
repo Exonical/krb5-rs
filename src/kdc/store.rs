@@ -535,6 +535,22 @@ pub trait AdminStore: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<Vec<PrincipalRecord>, StoreError>> + Send;
 
+    /// Every principal's name and realm, as [`AdminStore::list_principals`]
+    /// lists them. Backends override this to skip loading and decrypting
+    /// the full records.
+    fn list_principal_names(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(PrincipalName, String)>, StoreError>> + Send {
+        async move {
+            Ok(self
+                .list_principals()
+                .await?
+                .into_iter()
+                .map(|r| (r.entry.name, r.entry.realm))
+                .collect())
+        }
+    }
+
     /// The policy, if it exists.
     fn get_policy(
         &self,
@@ -714,6 +730,12 @@ impl<T: AdminStore + ?Sized> AdminStore for Arc<T> {
         (**self).list_principals()
     }
 
+    fn list_principal_names(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(PrincipalName, String)>, StoreError>> + Send {
+        (**self).list_principal_names()
+    }
+
     fn get_policy(
         &self,
         name: &str,
@@ -786,6 +808,12 @@ impl<T: AdminStore + ?Sized> AdminStore for &T {
         &self,
     ) -> impl Future<Output = Result<Vec<PrincipalRecord>, StoreError>> + Send {
         (**self).list_principals()
+    }
+
+    fn list_principal_names(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(PrincipalName, String)>, StoreError>> + Send {
+        (**self).list_principal_names()
     }
 
     fn get_policy(

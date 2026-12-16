@@ -1095,6 +1095,23 @@ impl FileStore {
         raws.iter().map(|r| self.decrypt_record(r)).collect()
     }
 
+    /// Every principal's name and realm, sorted as [`FileStore::mit_entries`]
+    /// sorts them, without decrypting any keys.
+    pub fn principal_names(&self) -> Result<Vec<(PrincipalName, String)>, StoreError> {
+        self.refresh(false)?;
+        let mut names: Vec<(PrincipalName, String)> = self
+            .read_cache()
+            .records
+            .values()
+            .map(|r| {
+                let realm = String::from_utf8_lossy(r.realm.as_bytes()).to_string();
+                (r.name.clone(), realm)
+            })
+            .collect();
+        names.sort_by_cached_key(|(name, realm)| unparse_name(name, realm));
+        Ok(names)
+    }
+
     /// Snapshot all principals and policies for migration to another
     /// authoritative backend.
     pub fn export_records(&self) -> Result<(Vec<PrincipalRecord>, Vec<Policy>), StoreError> {
@@ -1628,6 +1645,13 @@ impl AdminStore for FileStore {
         std::future::ready(self.list_records())
     }
 
+    fn list_principal_names(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(PrincipalName, String)>, StoreError>> + Send
+    {
+        std::future::ready(self.principal_names())
+    }
+
     fn get_policy(
         &self,
         name: &str,
@@ -1733,6 +1757,13 @@ impl AdminStore for FileCaller {
         &self,
     ) -> impl std::future::Future<Output = Result<Vec<PrincipalRecord>, StoreError>> + Send {
         std::future::ready(self.store.list_records())
+    }
+
+    fn list_principal_names(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(PrincipalName, String)>, StoreError>> + Send
+    {
+        std::future::ready(self.store.principal_names())
     }
 
     fn get_policy(
@@ -1861,6 +1892,35 @@ mod tests {
         };
         assert_eq!(mkvno("carol"), Some(2));
         assert_eq!(mkvno("alice"), Some(2));
+    }
+
+    #[tokio::test]
+    async fn principal_names_match_the_full_listings() {
+        let path = temp("names");
+        let master = master_key_from_password("R", "master", 18).expect("master");
+        let store = FileStore::create(&path, "R", &master).expect("create");
+        for n in ["carol", "alice", "bob"] {
+            store.create_record(user(n), None).expect("create");
+        }
+        let raw: Vec<_> = store
+            .mit_entries()
+            .expect("entries")
+            .into_iter()
+            .map(|e| (e.principal, e.realm))
+            .collect();
+        assert_eq!(store.principal_names().expect("names"), raw);
+        let mut listed: Vec<_> = store
+            .list_records()
+            .expect("records")
+            .into_iter()
+            .map(|r| (r.entry.name, r.entry.realm))
+            .collect();
+        let mut names = AdminStore::list_principal_names(&store)
+            .await
+            .expect("names");
+        listed.sort_by_cached_key(|(n, r)| unparse_name(n, r));
+        names.sort_by_cached_key(|(n, r)| unparse_name(n, r));
+        assert_eq!(names, listed);
     }
 
     #[test]

@@ -12,8 +12,8 @@ use krb5_rs::kdc::kdb::mit::ulog::{
     entry_from_update, lock_ulog, log_held, logged_update, reset_ulog, Ulog, Update,
 };
 use krb5_rs::kdc::kdb::mit::{
-    merge_policy, merge_record, new_entry, policy_from_entry, record_from_entry, unparse_name,
-    update_tl_data, MitEntry, MitPolicy, TlData, ACTKVNO, MKVNO,
+    merge_policy, merge_record, new_entry, parse_name, policy_from_entry, record_from_entry,
+    unparse_name, update_tl_data, MitEntry, MitPolicy, TlData, ACTKVNO, MKVNO,
 };
 use krb5_rs::kdc::{
     kerberos_time, random_keys, AdminStore, AuthState, AuthStateStore, AuthStateUpdate,
@@ -149,6 +149,27 @@ fn all_entries(g: &mut Guard<'_>) -> Result<Vec<MitEntry>, StoreError> {
                 err = Some(e);
                 Ok(false)
             }
+        })
+        .map_err(|e| io_err("iterating principals", e))?;
+    err.map_or(Ok(out), Err)
+}
+
+/// Every principal's name and realm in database order, parsed from the
+/// keys (`principal_key`: the unparsed name and its NUL) without decoding
+/// the entries.
+fn all_names(g: &mut Guard<'_>) -> Result<Vec<(PrincipalName, String)>, StoreError> {
+    let mut out = Vec::new();
+    let mut err = None;
+    g.principal
+        .for_each(|k, _| {
+            match parse_name(k.strip_suffix(&[0]).unwrap_or(&k)) {
+                Ok(n) => out.push(n),
+                Err(e) => {
+                    err = Some(e);
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         })
         .map_err(|e| io_err("iterating principals", e))?;
     err.map_or(Ok(out), Err)
@@ -741,6 +762,11 @@ impl Db2Store {
         Ok(self.dump_entries()?.0)
     }
 
+    /// Every principal's name and realm, in [`Db2Store::raw_entries`] order.
+    pub fn principal_names(&self) -> Result<Vec<(PrincipalName, String)>, StoreError> {
+        all_names(&mut self.read()?)
+    }
+
     pub fn update_raw<F>(&self, name: &PrincipalName, realm: &str, f: F) -> Result<bool, StoreError>
     where
         F: FnOnce(&mut MitEntry, &MasterKeys) -> Result<bool, StoreError>,
@@ -1161,6 +1187,10 @@ impl AdminStore for Db2Store {
         self.list_records_sync()
     }
 
+    async fn list_principal_names(&self) -> Result<Vec<(PrincipalName, String)>, StoreError> {
+        self.principal_names()
+    }
+
     async fn get_policy(&self, name: &str) -> Result<Option<Policy>, StoreError> {
         self.get_policy_sync(name)
     }
@@ -1253,6 +1283,13 @@ impl AdminStore for CallerStore {
         &self,
     ) -> impl std::future::Future<Output = Result<Vec<PrincipalRecord>, StoreError>> + Send {
         self.store.list_principals()
+    }
+
+    fn list_principal_names(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(PrincipalName, String)>, StoreError>> + Send
+    {
+        self.store.list_principal_names()
     }
 
     fn get_policy(

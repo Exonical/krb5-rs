@@ -182,6 +182,10 @@ impl AdminStore for LdapStore {
         self.list_records().await
     }
 
+    async fn list_principal_names(&self) -> Result<Vec<(PrincipalName, String)>, StoreError> {
+        self.principal_names().await
+    }
+
     async fn get_policy(&self, name: &str) -> Result<Option<Policy>, StoreError> {
         LdapStore::get_policy(self, name).await
     }
