@@ -1,6 +1,9 @@
 //! MIT's `plugins/audit/simple` (`au_simple_main.c`): each KDC event, encoded
 //! as JSON by [`krb5_rs::kdc::plugins::jenc`], goes to the Linux audit
 //! subsystem the way libaudit's `audit_log_user_message` sends it.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use std::sync::mpsc::{self, TrySendError};
 
 use krb5_rs::kdc::plugins::{jenc, Audit, AuditState};
 
@@ -44,11 +47,25 @@ pub fn user_message(json: &[u8], exe: &str, tty: Option<&str>, success: bool) ->
     m
 }
 
-/// `audit_simple`: `fd` is the `audit_open` socket.
+/// How many events may wait for the audit thread before `log` blocks.
+const QUEUE_DEPTH: usize = 1024;
+
+/// A request to the audit thread.
+enum Msg {
+    /// `audit_log_user_message`'s message type and text.
+    Event(u16, Vec<u8>),
+    /// Answered once every earlier event has been sent.
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// `audit_simple`. The `audit_open` socket belongs to a dedicated thread
+/// that sends each event and waits for its acknowledgement, in order, so
+/// KDC requests neither share a lock nor wait on the kernel.
 pub struct SimpleAudit {
-    #[cfg(target_os = "linux")]
-    sock: linux::Netlink,
+    queue: mpsc::SyncSender<Msg>,
     exe: String,
+    /// libaudit's `_get_tty`, read once: standard input does not change.
+    tty: Option<String>,
 }
 
 impl SimpleAudit {
@@ -61,28 +78,60 @@ impl SimpleAudit {
             let exe = std::fs::read_link("/proc/self/exe")
                 .map(|p| exe_field(p.as_os_str().as_bytes()))
                 .unwrap_or_else(|_| "\"?\"".into());
-            Some(Self {
-                sock: linux::Netlink::open()?,
-                exe,
-            })
+            let mut sock = linux::Netlink::open()?;
+            Self::start(exe, tty(), move |kind, msg| sock.send(kind, msg))
         }
         #[cfg(not(target_os = "linux"))]
         None
     }
 
+    /// Spawns the audit thread, which hands each event to `send`.
+    fn start(
+        exe: String,
+        tty: Option<String>,
+        mut send: impl FnMut(u16, &[u8]) -> std::io::Result<()> + Send + 'static,
+    ) -> Option<Self> {
+        let (queue, rx) = mpsc::sync_channel(QUEUE_DEPTH);
+        std::thread::Builder::new()
+            .name("audit-simple".into())
+            .spawn(move || {
+                for m in rx {
+                    match m {
+                        Msg::Event(kind, msg) => {
+                            if let Err(e) = send(kind, &msg) {
+                                tracing::debug!("audit_log_user_message: {e}");
+                            }
+                        }
+                        Msg::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .inspect_err(|e| tracing::error!("audit thread: {e}"))
+            .ok()?;
+        Some(Self { queue, exe, tty })
+    }
+
     fn log(&self, kind: u16, json: &[u8], success: bool) {
-        let tty = tty();
-        let msg = user_message(json, &self.exe, tty.as_deref(), success);
-        #[cfg(target_os = "linux")]
-        if let Err(e) = self.sock.send(kind, &msg) {
-            tracing::debug!("audit_log_user_message: {e}");
+        let msg = user_message(json, &self.exe, self.tty.as_deref(), success);
+        // A full queue blocks rather than dropping the event.
+        if let Err(TrySendError::Full(m)) = self.queue.try_send(Msg::Event(kind, msg)) {
+            let _ = self.queue.send(m);
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (kind, msg);
+    }
+
+    /// Waits until every queued event has been sent.
+    fn flush(&self) {
+        let (done, wait) = mpsc::sync_channel(1);
+        if self.queue.send(Msg::Flush(done)).is_ok() {
+            let _ = wait.recv();
+        }
     }
 }
 
 /// libaudit's `_get_tty`: standard input's terminal, without `/dev/`.
+#[cfg(target_os = "linux")]
 fn tty() -> Option<String> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
@@ -102,6 +151,8 @@ impl Audit for SimpleAudit {
     }
     fn kdc_stop(&self, ok: bool) {
         self.log(AUDIT_USER_END, &jenc::kdc_stop(ok), ok);
+        // The KDC exits after kdc_stop; deliver everything first.
+        self.flush();
     }
     fn as_req(&self, ok: bool, st: &AuditState) {
         self.log(AUDIT_USER_AUTH, &jenc::as_req(ok, st), ok);
@@ -124,8 +175,6 @@ impl Audit for SimpleAudit {
 mod linux {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::Mutex;
 
     const NETLINK_AUDIT: libc::c_int = 9;
     const NLMSG_ERROR: u16 = 2;
@@ -133,11 +182,11 @@ mod linux {
     /// How long `check_ack` waits for the kernel's answer.
     const ACK_TIMEOUT_MS: libc::c_int = 500;
 
-    /// An `audit_open` socket. Sends are serialized so each waits for its
-    /// own acknowledgement, as libaudit's `audit_send` does.
+    /// An `audit_open` socket. Each send waits for its own
+    /// acknowledgement, as libaudit's `audit_send` does.
     pub struct Netlink {
-        fd: Mutex<OwnedFd>,
-        seq: AtomicU32,
+        fd: OwnedFd,
+        seq: u32,
     }
 
     impl Netlink {
@@ -155,16 +204,14 @@ mod linux {
             }
             // SAFETY: fd is a new descriptor owned by nothing else.
             let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-            Some(Self {
-                fd: Mutex::new(fd),
-                seq: AtomicU32::new(1),
-            })
+            Some(Self { fd, seq: 1 })
         }
 
         /// `audit_send_user_message`: the text and its NUL, with
         /// `NLM_F_REQUEST | NLM_F_ACK`, then `check_ack`.
-        pub fn send(&self, kind: u16, text: &[u8]) -> io::Result<()> {
-            let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        pub fn send(&mut self, kind: u16, text: &[u8]) -> io::Result<()> {
+            let seq = self.seq;
+            self.seq = self.seq.wrapping_add(1);
             let len = NLMSG_HDRLEN + text.len() + 1;
             let mut buf = Vec::with_capacity((len + 3) & !3);
             buf.extend_from_slice(&(len as u32).to_ne_bytes());
@@ -175,8 +222,7 @@ mod linux {
             buf.extend_from_slice(text);
             buf.push(0);
             buf.resize((len + 3) & !3, 0);
-            let fd = self.fd.lock().unwrap_or_else(|e| e.into_inner());
-            let raw = fd.as_raw_fd();
+            let raw = self.fd.as_raw_fd();
             // SAFETY: an all-zero sockaddr_nl addresses the kernel.
             let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
             addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
@@ -265,6 +311,33 @@ mod tests {
         let m = user_message(b"{}", "x", Some("pts/1"), false);
         assert!(m.ends_with(b"terminal=pts/1 res=failed"));
         assert_eq!(user_message(&[b'a'; 10000], "x", None, true).len(), 8969);
+    }
+
+    #[test]
+    fn events_reach_the_audit_thread_in_order_before_kdc_stop_returns() {
+        use std::sync::{Arc, Mutex};
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let a = SimpleAudit::start("x".into(), Some("pts/1".into()), move |kind, msg| {
+            log.lock().expect("lock").push((kind, msg.to_vec()));
+            Err(std::io::Error::other("ignored"))
+        })
+        .expect("start");
+        a.kdc_start(true);
+        for i in 0..2 * QUEUE_DEPTH {
+            a.log(AUDIT_USER_AUTH, format!("{i}").as_bytes(), true);
+        }
+        a.kdc_stop(false);
+        let sent = sent.lock().expect("lock");
+        assert_eq!(sent.len(), 2 * QUEUE_DEPTH + 2);
+        assert_eq!(sent[0].0, AUDIT_USER_START);
+        assert!(sent[0].1.ends_with(b"terminal=pts/1 res=success"));
+        for (i, (kind, msg)) in sent[1..=2 * QUEUE_DEPTH].iter().enumerate() {
+            assert_eq!(*kind, AUDIT_USER_AUTH);
+            assert!(msg.starts_with(format!("{i} exe=x ").as_bytes()));
+        }
+        assert_eq!(sent[2 * QUEUE_DEPTH + 1].0, AUDIT_USER_END);
+        assert!(sent[2 * QUEUE_DEPTH + 1].1.ends_with(b"res=failed"));
     }
 
     #[test]
