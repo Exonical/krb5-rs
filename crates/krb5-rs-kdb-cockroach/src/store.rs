@@ -1,5 +1,7 @@
 //! [`CockroachStore`]: the authoritative store.
 
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -1911,110 +1913,142 @@ struct PollRead {
 }
 
 async fn materialize_changes(tx: &Tx, rows: &[LogRow]) -> Result<Vec<Change>, TxError> {
-    // The state of each changed entity at the same read timestamp; absent
-    // means deleted, with the log row's version.
-    let mut seen: Vec<(String, String, String)> = Vec::new();
-    let mut changes = Vec::new();
+    // Each changed entity once, ordered by its last log row, with its newest
+    // log version (the version of a deletion whose row is gone).
+    let mut latest: HashMap<(&str, &str, &str), ReplicationTs> = HashMap::new();
+    let mut order: Vec<(&str, &str, &str)> = Vec::new();
     for r in rows.iter().rev() {
-        let id = (r.entity.clone(), r.realm.clone(), r.key.clone());
-        if seen.contains(&id) {
-            continue;
+        let id = (r.entity.as_str(), r.realm.as_str(), r.key.as_str());
+        match latest.entry(id) {
+            Entry::Occupied(mut e) => {
+                if r.mvcc_ts > *e.get() {
+                    e.insert(r.mvcc_ts);
+                }
+            }
+            Entry::Vacant(e) => {
+                e.insert(r.mvcc_ts);
+                order.push(id);
+            }
         }
-        seen.push(id);
-        let fallback_version = rows
-            .iter()
-            .filter(|o| o.entity == r.entity && o.realm == r.realm && o.key == r.key)
-            .map(|o| o.mvcc_ts)
-            .max()
-            .unwrap_or(r.mvcc_ts);
-        changes.push(match r.entity.as_str() {
+    }
+    order.reverse();
+
+    let (mut principal_realms, mut principal_names) = (Vec::new(), Vec::new());
+    let mut policy_names = Vec::new();
+    let (mut lockout_realms, mut lockout_names) = (Vec::new(), Vec::new());
+    for &(entity, realm, key) in &order {
+        match entity {
             "principal" => {
-                let found = tx
-                    .query(
-                        &principal_sql("WHERE p.realm = $1 AND p.name = $2"),
-                        &[&r.realm, &r.key],
-                    )
-                    .await?;
-                match stored_principals(&found)?.into_iter().next() {
-                    Some((_, version, true)) => Change::DeletePrincipal {
-                        realm: r.realm.clone(),
-                        name: decode_principal_key(&r.key, 1)?,
-                        version,
-                    },
-                    Some((principal, version, false)) => {
-                        Change::UpsertPrincipal { principal, version }
-                    }
-                    None => Change::DeletePrincipal {
-                        realm: r.realm.clone(),
-                        name: decode_principal_key(&r.key, 1)?,
-                        version: fallback_version,
-                    },
-                }
+                principal_realms.push(realm);
+                principal_names.push(key);
             }
-            "policy" => {
-                let found = tx
-                    .query(
-                        &format!("SELECT {POLICY_COLUMNS} FROM policies WHERE name = $1"),
-                        &[&r.key],
-                    )
-                    .await?;
-                match found.first() {
-                    Some(row) => {
-                        let (policy, version, deleted) = policy_of(row)?;
-                        if deleted {
-                            Change::DeletePolicy {
-                                name: r.key.clone(),
-                                version,
-                            }
-                        } else {
-                            Change::UpsertPolicy { policy, version }
-                        }
-                    }
-                    None => Change::DeletePolicy {
-                        name: r.key.clone(),
-                        version: fallback_version,
-                    },
-                }
-            }
+            "policy" => policy_names.push(key),
             "lockout" => {
-                let found = tx
-                    .query(
-                        &format!(
-                            "SELECT {LOCKOUT_COLUMNS} FROM lockouts \
-                             WHERE realm = $1 AND name = $2"
-                        ),
-                        &[&r.realm, &r.key],
-                    )
-                    .await?;
-                match found.first() {
-                    Some(row) => {
-                        let (record, version, deleted) = lockout_of(row)?;
-                        if deleted {
-                            Change::DeleteLockout {
-                                realm: r.realm.clone(),
-                                name: decode_principal_key(&r.key, 1)?,
-                                version,
-                            }
-                        } else {
-                            Change::UpsertLockout { record, version }
-                        }
-                    }
-                    None => Change::DeleteLockout {
-                        realm: r.realm.clone(),
-                        name: decode_principal_key(&r.key, 1)?,
-                        version: fallback_version,
-                    },
-                }
+                lockout_realms.push(realm);
+                lockout_names.push(key);
             }
             other => {
                 return Err(
                     StoreError::corrupt(format!("unknown replication entity {other:?}")).into(),
                 )
             }
+        }
+    }
+
+    // One query per entity type, all at the transaction's read timestamp.
+    let mut principals = HashMap::new();
+    if !principal_names.is_empty() {
+        let found = tx
+            .query(
+                &principal_sql(
+                    "WHERE (p.realm, p.name) IN \
+                     (SELECT * FROM unnest($1::STRING[], $2::STRING[]))",
+                ),
+                &[&principal_realms, &principal_names],
+            )
+            .await?;
+        let mut ids: Vec<(String, String)> = Vec::new();
+        for row in &found {
+            let id = (row.get(0), row.get(1));
+            if ids.last() != Some(&id) {
+                ids.push(id);
+            }
+        }
+        principals.extend(ids.into_iter().zip(stored_principals(&found)?));
+    }
+    let mut policies = HashMap::new();
+    if !policy_names.is_empty() {
+        let found = tx
+            .query(
+                &format!("SELECT {POLICY_COLUMNS} FROM policies WHERE name = ANY($1::STRING[])"),
+                &[&policy_names],
+            )
+            .await?;
+        for row in &found {
+            policies.insert(row.get::<_, String>(0), policy_of(row)?);
+        }
+    }
+    let mut lockouts = HashMap::new();
+    if !lockout_names.is_empty() {
+        let found = tx
+            .query(
+                &format!(
+                    "SELECT {LOCKOUT_COLUMNS} FROM lockouts WHERE (realm, name) IN \
+                     (SELECT * FROM unnest($1::STRING[], $2::STRING[]))"
+                ),
+                &[&lockout_realms, &lockout_names],
+            )
+            .await?;
+        for row in &found {
+            let id: (String, String) = (row.get(0), row.get(1));
+            lockouts.insert(id, lockout_of(row)?);
+        }
+    }
+
+    let mut changes = Vec::with_capacity(order.len());
+    for id @ (entity, realm, key) in order {
+        let fallback_version = latest[&id];
+        let owned = (realm.to_owned(), key.to_owned());
+        changes.push(match entity {
+            "principal" => match principals.remove(&owned) {
+                Some((_, version, true)) => Change::DeletePrincipal {
+                    realm: owned.0,
+                    name: decode_principal_key(key, 1)?,
+                    version,
+                },
+                Some((principal, version, false)) => Change::UpsertPrincipal { principal, version },
+                None => Change::DeletePrincipal {
+                    realm: owned.0,
+                    name: decode_principal_key(key, 1)?,
+                    version: fallback_version,
+                },
+            },
+            "policy" => match policies.remove(key) {
+                Some((_, version, true)) => Change::DeletePolicy {
+                    name: owned.1,
+                    version,
+                },
+                Some((policy, version, false)) => Change::UpsertPolicy { policy, version },
+                None => Change::DeletePolicy {
+                    name: owned.1,
+                    version: fallback_version,
+                },
+            },
+            _ => match lockouts.remove(&owned) {
+                Some((_, version, true)) => Change::DeleteLockout {
+                    realm: owned.0,
+                    name: decode_principal_key(key, 1)?,
+                    version,
+                },
+                Some((record, version, false)) => Change::UpsertLockout { record, version },
+                None => Change::DeleteLockout {
+                    realm: owned.0,
+                    name: decode_principal_key(key, 1)?,
+                    version: fallback_version,
+                },
+            },
         });
     }
-    // `rev()` above walked newest first; keep commit order.
-    changes.reverse();
     Ok(changes)
 }
 
