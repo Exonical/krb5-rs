@@ -245,6 +245,13 @@ impl Hash {
         })
     }
 
+    /// Drop the page cache once it holds more than `max_pages` clean pages.
+    pub fn trim_cache(&mut self, max_pages: usize) {
+        if self.pages.len() > max_pages && self.dirty.is_empty() && !self.modified {
+            self.pages = HashMap::new();
+        }
+    }
+
     /// A new database laid out as libdb2's `init_htab` does.
     pub fn create(file: File, bsize: u32, ffactor: u32, nelem: u32) -> io::Result<Self> {
         let bshift = log2(bsize);

@@ -99,7 +99,7 @@ fn admin_name(realm: &str) -> Vec<u8> {
     unparse_name(&PrincipalName::new_principal("krb5-rs-kdb"), realm)
 }
 
-async fn spawn_write<T, F>(operation: &'static str, f: F) -> Result<T, StoreError>
+async fn run_blocking<T, F>(operation: &'static str, f: F) -> Result<T, StoreError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, StoreError> + Send + 'static,
@@ -110,7 +110,7 @@ where
 }
 
 fn get_entry(g: &mut Guard<'_>, key: &[u8]) -> Result<Option<MitEntry>, StoreError> {
-    g.principal
+    g.principal()
         .get(key)
         .map_err(|e| io_err("reading principal", e))?
         .map(|v| decode_entry(&v))
@@ -119,7 +119,7 @@ fn get_entry(g: &mut Guard<'_>, key: &[u8]) -> Result<Option<MitEntry>, StoreErr
 
 fn put_entry(g: &mut Guard<'_>, entry: &MitEntry) -> Result<Vec<u8>, StoreError> {
     let (key, value) = encode_entry(entry)?;
-    g.principal
+    g.principal()
         .put(&key, &value)
         .map_err(|e| io_err("writing principal", e))?;
     Ok(key)
@@ -131,7 +131,7 @@ fn delete_entry(g: &mut Guard<'_>, key: &[u8]) -> Result<bool, StoreError> {
         return Ok(false);
     };
     put_entry(g, &zeroed_keys(entry))?;
-    g.principal
+    g.principal()
         .delete(key)
         .map_err(|e| io_err("deleting principal", e))
 }
@@ -139,7 +139,7 @@ fn delete_entry(g: &mut Guard<'_>, key: &[u8]) -> Result<bool, StoreError> {
 fn all_entries(g: &mut Guard<'_>) -> Result<Vec<MitEntry>, StoreError> {
     let mut out = Vec::new();
     let mut err = None;
-    g.principal
+    g.principal()
         .for_each(|_, v| match decode_entry(&v) {
             Ok(e) => {
                 out.push(e);
@@ -160,7 +160,7 @@ fn all_entries(g: &mut Guard<'_>) -> Result<Vec<MitEntry>, StoreError> {
 fn all_names(g: &mut Guard<'_>) -> Result<Vec<(PrincipalName, String)>, StoreError> {
     let mut out = Vec::new();
     let mut err = None;
-    g.principal
+    g.principal()
         .for_each(|k, _| {
             match parse_name(k.strip_suffix(&[0]).unwrap_or(&k)) {
                 Ok(n) => out.push(n),
@@ -1089,24 +1089,43 @@ impl CallerStore {
 }
 
 impl PrincipalStore for Db2Store {
-    async fn lookup(
+    fn lookup(
         &self,
         name: &PrincipalName,
         realm: &str,
-    ) -> Result<Option<PrincipalEntry>, StoreError> {
-        self.principal_sync(name, realm)
+    ) -> impl std::future::Future<Output = Result<Option<PrincipalEntry>, StoreError>> + Send {
+        let store = self.clone();
+        let name = name.clone();
+        let realm = realm.to_owned();
+        run_blocking("principal lookup", move || {
+            store.principal_sync(&name, &realm)
+        })
     }
 }
 
 impl PolicyStore for Db2Store {
-    async fn policy(&self, name: &str) -> Result<Option<Policy>, StoreError> {
-        self.get_policy_sync(name)
+    fn policy(
+        &self,
+        name: &str,
+    ) -> impl std::future::Future<Output = Result<Option<Policy>, StoreError>> + Send {
+        let store = self.clone();
+        let name = name.to_owned();
+        run_blocking("policy lookup", move || store.get_policy_sync(&name))
     }
 }
 
 impl AuthStateStore for Db2Store {
-    async fn auth_state(&self, name: &PrincipalName, realm: &str) -> Result<AuthState, StoreError> {
-        self.auth_state_sync(name, realm)
+    fn auth_state(
+        &self,
+        name: &PrincipalName,
+        realm: &str,
+    ) -> impl std::future::Future<Output = Result<AuthState, StoreError>> + Send {
+        let store = self.clone();
+        let name = name.clone();
+        let realm = realm.to_owned();
+        run_blocking("lockout lookup", move || {
+            store.auth_state_sync(&name, &realm)
+        })
     }
 
     fn apply(
@@ -1119,27 +1138,36 @@ impl AuthStateStore for Db2Store {
         let name = name.clone();
         let realm = realm.to_owned();
         let update = *update;
-        spawn_write("lockout update", move || {
+        run_blocking("lockout update", move || {
             store.apply_auth_state_sync(&name, &realm, update)
         })
     }
 }
 
 impl HealthCheck for Db2Store {
-    async fn health(&self) -> Result<(), StoreError> {
-        self.read()
-            .map(|_| ())
-            .map_err(|e| StoreError::unavailable(format!("db2 health check: {e}")))
+    fn health(&self) -> impl std::future::Future<Output = Result<(), StoreError>> + Send {
+        let store = self.clone();
+        run_blocking("health check", move || {
+            store
+                .read()
+                .map(|_| ())
+                .map_err(|e| StoreError::unavailable(format!("db2 health check: {e}")))
+        })
     }
 }
 
 impl AdminStore for Db2Store {
-    async fn get_record(
+    fn get_record(
         &self,
         name: &PrincipalName,
         realm: &str,
-    ) -> Result<Option<PrincipalRecord>, StoreError> {
-        self.get_record_sync(name, realm)
+    ) -> impl std::future::Future<Output = Result<Option<PrincipalRecord>, StoreError>> + Send {
+        let store = self.clone();
+        let name = name.clone();
+        let realm = realm.to_owned();
+        run_blocking("principal lookup", move || {
+            store.get_record_sync(&name, &realm)
+        })
     }
 
     fn create_principal(
@@ -1148,7 +1176,7 @@ impl AdminStore for Db2Store {
         last_pwd_change: Option<KerberosTime>,
     ) -> impl std::future::Future<Output = Result<(), StoreError>> + Send {
         let store = self.clone();
-        spawn_write("principal create", move || {
+        run_blocking("principal create", move || {
             store.create_principal_sync(entry, last_pwd_change)
         })
     }
@@ -1165,7 +1193,7 @@ impl AdminStore for Db2Store {
         let store = self.clone();
         let name = name.clone();
         let realm = realm.to_owned();
-        spawn_write("principal update", move || {
+        run_blocking("principal update", move || {
             store.update_principal_sync(&name, &realm, f)
         })
     }
@@ -1178,21 +1206,31 @@ impl AdminStore for Db2Store {
         let store = self.clone();
         let name = name.clone();
         let realm = realm.to_owned();
-        spawn_write("principal delete", move || {
+        run_blocking("principal delete", move || {
             store.delete_principal_sync(&name, &realm)
         })
     }
 
-    async fn list_principals(&self) -> Result<Vec<PrincipalRecord>, StoreError> {
-        self.list_records_sync()
+    fn list_principals(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<PrincipalRecord>, StoreError>> + Send {
+        let store = self.clone();
+        run_blocking("principal list", move || store.list_records_sync())
     }
 
-    async fn list_principal_names(&self) -> Result<Vec<(PrincipalName, String)>, StoreError> {
-        self.principal_names()
+    fn list_principal_names(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(PrincipalName, String)>, StoreError>> + Send
+    {
+        let store = self.clone();
+        run_blocking("principal name list", move || store.principal_names())
     }
 
-    async fn get_policy(&self, name: &str) -> Result<Option<Policy>, StoreError> {
-        self.get_policy_sync(name)
+    fn get_policy(
+        &self,
+        name: &str,
+    ) -> impl std::future::Future<Output = Result<Option<Policy>, StoreError>> + Send {
+        self.policy(name)
     }
 
     fn create_policy(
@@ -1200,7 +1238,7 @@ impl AdminStore for Db2Store {
         policy: Policy,
     ) -> impl std::future::Future<Output = Result<(), StoreError>> + Send {
         let store = self.clone();
-        spawn_write("policy create", move || store.create_policy_sync(policy))
+        run_blocking("policy create", move || store.create_policy_sync(policy))
     }
 
     fn update_policy<F>(
@@ -1213,7 +1251,7 @@ impl AdminStore for Db2Store {
     {
         let store = self.clone();
         let name = name.to_owned();
-        spawn_write("policy update", move || store.update_policy_sync(&name, f))
+        run_blocking("policy update", move || store.update_policy_sync(&name, f))
     }
 
     fn delete_policy(
@@ -1222,11 +1260,14 @@ impl AdminStore for Db2Store {
     ) -> impl std::future::Future<Output = Result<bool, StoreError>> + Send {
         let store = self.clone();
         let name = name.to_owned();
-        spawn_write("policy delete", move || store.delete_policy_sync(&name))
+        run_blocking("policy delete", move || store.delete_policy_sync(&name))
     }
 
-    async fn list_policies(&self) -> Result<Vec<Policy>, StoreError> {
-        self.list_policies_sync()
+    fn list_policies(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<Policy>, StoreError>> + Send {
+        let store = self.clone();
+        run_blocking("policy list", move || store.list_policies_sync())
     }
 }
 
@@ -1247,7 +1288,7 @@ impl AdminStore for CallerStore {
         let store = self.store.clone();
         let modifier = self.modifier.clone();
         let tl = self.tl_data.clone();
-        spawn_write("principal create", move || {
+        run_blocking("principal create", move || {
             store.create_principal_as(entry, last_pwd_change, modifier, &tl)
         })
     }
@@ -1266,7 +1307,7 @@ impl AdminStore for CallerStore {
         let name = name.clone();
         let realm = realm.to_owned();
         let tl = self.tl_data.clone();
-        spawn_write("principal update", move || {
+        run_blocking("principal update", move || {
             store.update_principal_as(&name, &realm, modifier, &tl, f)
         })
     }

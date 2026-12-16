@@ -3,13 +3,15 @@
 //! Writes serialise through `<path>.lock` (created exclusively), rewrite the
 //! database to `<path>.tmp`, sync it and rename it over the original, so a
 //! reader never sees a partial file. Readers reload when the file's
-//! modification time or length changes.
+//! modification time or length changes, checked at most once per
+//! [`FRESHNESS_INTERVAL`]; this process's own writes reload immediately.
 
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
 use rasn::types::{GeneralString, OctetString};
@@ -106,6 +108,10 @@ fn string_list(l: &Option<Vec<GeneralString>>) -> Vec<String> {
 
 type Stamp = (SystemTime, u64);
 
+/// How long a read trusts the cache before checking the file's stamp again,
+/// so a request's several lookups share one `stat`.
+pub const FRESHNESS_INTERVAL: Duration = Duration::from_millis(100);
+
 #[derive(Default)]
 struct Cache {
     stamp: Option<Stamp>,
@@ -129,6 +135,11 @@ pub struct FileStore {
     ulog: Option<Ulog>,
     /// Serializes this process's writers, which `<path>.lock` would refuse.
     gate: Mutex<()>,
+    /// Origin of `checked_at`.
+    epoch: Instant,
+    /// Nanoseconds after `epoch` of the last freshness check, plus one;
+    /// 0 before the first.
+    checked_at: AtomicU64,
 }
 
 /// Which principals a write logs to the update log.
@@ -567,6 +578,8 @@ impl FileStore {
             cache: RwLock::new(Cache::default()),
             ulog: None,
             gate: Mutex::new(()),
+            epoch: Instant::now(),
+            checked_at: AtomicU64::new(0),
         }
     }
 
@@ -702,10 +715,31 @@ impl FileStore {
         self.cache.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Reload the cache if the file changed (or `force`).
+    fn since_epoch(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// Whether the file was checked within [`FRESHNESS_INTERVAL`].
+    fn checked_recently(&self) -> bool {
+        match self.checked_at.load(Ordering::Acquire) {
+            0 => false,
+            at => {
+                let age = self.since_epoch().saturating_sub(at - 1);
+                u128::from(age) < FRESHNESS_INTERVAL.as_nanos()
+            }
+        }
+    }
+
+    /// Reload the cache if the file changed (or `force`). Without `force`,
+    /// the file is checked at most once per [`FRESHNESS_INTERVAL`].
     fn refresh(&self, force: bool) -> Result<(), StoreError> {
+        if !force && self.checked_recently() {
+            return Ok(());
+        }
+        let checked = self.since_epoch().saturating_add(1);
         let current = stamp_of(&self.path)?;
         if !force && self.read_cache().stamp == Some(current) {
+            self.checked_at.store(checked, Ordering::Release);
             return Ok(());
         }
         let (stamp, file) = read_file(&self.path)?;
@@ -744,6 +778,7 @@ impl FileStore {
             records,
             policies,
         };
+        self.checked_at.store(checked, Ordering::Release);
         Ok(())
     }
 
@@ -846,8 +881,12 @@ impl FileStore {
 
     /// Take the write lock (`<path>.lock`) until the guard drops, so no
     /// file-store writer changes the database meanwhile (klmdb migration).
+    /// The next read checks the file, so it sees writes committed before
+    /// the lock was taken.
     pub fn write_lock(&self) -> Result<impl Drop, StoreError> {
-        self.lock()
+        let guard = self.lock()?;
+        self.checked_at.store(0, Ordering::Release);
+        Ok(guard)
     }
 
     /// Run `f` over the on-disk principal list under the write lock.
@@ -1883,6 +1922,7 @@ mod tests {
             Ok(())
         })
         .expect("rekey alice");
+        std::thread::sleep(FRESHNESS_INTERVAL);
         let mkvno = |n: &str| {
             b.raw_entries()
                 .expect("entries")
@@ -2229,6 +2269,18 @@ mod tests {
     }
 
     #[test]
+    fn reads_under_the_write_lock_see_writes_committed_before_it() {
+        let path = temp("write_lock_fresh");
+        let master = master_key_from_password("R", "m", 18).expect("master");
+        let a = FileStore::create(&path, "R", &master).expect("create");
+        let b = FileStore::open(&path, &master).expect("open");
+        assert_eq!(b.export_records().expect("export").0.len(), 2);
+        a.create_record(user("late"), None).expect("late");
+        let _lock = b.write_lock().expect("lock");
+        assert_eq!(b.export_records().expect("export").0.len(), 3);
+    }
+
+    #[test]
     fn lockout_fields_persist_in_the_entry_like_db2() {
         let path = temp("lockout");
         let master = master_key_from_password("R", "m", 18).expect("master");
@@ -2261,6 +2313,7 @@ mod tests {
             record_success: true,
         };
         reopened.apply_lockout(&a, "R", &success).expect("success");
+        std::thread::sleep(FRESHNESS_INTERVAL);
         let state = store.lockout_state(&a, "R").expect("state");
         assert_eq!(
             (state.fail_count, state.last_failed, state.last_success),

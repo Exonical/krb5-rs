@@ -10,7 +10,14 @@ use krb5_rs::types::{KerberosTime, PrincipalName};
 use ldap3::{Mod, Scope};
 
 use crate::attr::string_time;
-use crate::store::{ldap_err, LdapStore};
+use crate::store::{attrs_of, ldap_err, LdapStore};
+
+/// The lockout attributes [`LdapStore::read_auth_state`] fetches.
+const AUTH_STATE_ATTRS: [&str; 3] = [
+    "krbLoginFailedCount",
+    "krbLastFailedAuth",
+    "krbLastSuccessfulAuth",
+];
 
 fn time_value(t: i64) -> HashSet<Vec<u8>> {
     if t <= 0 {
@@ -21,22 +28,24 @@ fn time_value(t: i64) -> HashSet<Vec<u8>> {
 }
 
 impl LdapStore {
-    /// The lockout state stored on the entry.
+    /// The lockout state stored on the entry, read without its keys,
+    /// the rest of the entry or its ticket policy.
     pub async fn read_auth_state(
         &self,
         name: &PrincipalName,
         realm: &str,
     ) -> Result<Option<(String, AuthState)>, StoreError> {
-        Ok(self.search_raw(name, realm).await?.map(|f| {
-            (
-                f.meta.dn,
-                AuthState {
-                    fail_count: f.entry.fail_auth_count,
-                    last_failed: i64::from(f.entry.last_failed),
-                    last_success: i64::from(f.entry.last_success),
-                },
-            )
-        }))
+        let Some(se) = self.search_entry(name, realm, &AUTH_STATE_ATTRS).await? else {
+            return Ok(None);
+        };
+        let dn = se.dn.clone();
+        let a = attrs_of(se);
+        let state = AuthState {
+            fail_count: a.int("krbLoginFailedCount").unwrap_or(0),
+            last_failed: i64::from(a.time("krbLastFailedAuth")?.unwrap_or(0)),
+            last_success: i64::from(a.time("krbLastSuccessfulAuth")?.unwrap_or(0)),
+        };
+        Ok(Some((dn, state)))
     }
 }
 

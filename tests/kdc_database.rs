@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use krb5_rs::crypto::{find_etype, SaltType};
 use krb5_rs::kdc::kdb::admin::{Admin, AttrChange, PrincipalOptions};
-use krb5_rs::kdc::kdb::{master_key_from_password, read_stash, write_stash, FileStore};
+use krb5_rs::kdc::kdb::{
+    master_key_from_password, read_stash, write_stash, FileStore, FRESHNESS_INTERVAL,
+};
 use krb5_rs::kdc::{Kdc, KdcConfig, PrincipalAttributes, PrincipalStore};
 use krb5_rs::keytab::{FileKeytab, Keytab};
 use krb5_rs::protocol::ap::{ApReqOptions, AuthContext};
@@ -196,6 +198,7 @@ async fn file_store_write_by_second_instance_is_seen_by_first() {
             &PrincipalOptions::default(),
         )
         .expect("addprinc");
+    tokio::time::sleep(FRESHNESS_INTERVAL).await;
     assert!(first
         .lookup(&name("late"), REALM)
         .await
@@ -204,6 +207,7 @@ async fn file_store_write_by_second_instance_is_seen_by_first() {
     Admin::new(&second, keysalts())
         .delete_principal(&name("late"), REALM)
         .expect("delprinc");
+    tokio::time::sleep(FRESHNESS_INTERVAL).await;
     assert!(first
         .lookup(&name("late"), REALM)
         .await

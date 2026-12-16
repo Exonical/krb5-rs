@@ -25,7 +25,7 @@ pub mod restrictions;
 pub mod test;
 
 pub use crate::kdc::store::PrincipalRecord;
-pub use file::{FileCaller, FileStore};
+pub use file::{FileCaller, FileStore, FRESHNESS_INTERVAL};
 pub use master::{
     master_key_from_password, master_key_from_password_named, read_stash, read_stash_named,
     write_stash, write_stash_named,

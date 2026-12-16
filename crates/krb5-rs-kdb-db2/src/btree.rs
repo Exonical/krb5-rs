@@ -363,6 +363,13 @@ impl Btree {
         &self.file
     }
 
+    /// Drop the page cache once it holds more than `max_pages` clean pages.
+    pub fn trim_cache(&mut self, max_pages: usize) {
+        if self.cache.len() > max_pages && self.dirty.is_empty() && !self.meta_dirty {
+            self.cache = HashMap::new();
+        }
+    }
+
     fn page(&mut self, pgno: u32) -> io::Result<&Page> {
         self.page_mut_inner(pgno, false).map(|p| &*p)
     }

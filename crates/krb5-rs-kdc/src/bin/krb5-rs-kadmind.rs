@@ -2326,6 +2326,7 @@ fn main() {
         .build()
         .unwrap_or_else(|e| die(format!("{e} while initializing")))
         .block_on(kadmind(args));
+    klog::flush();
 }
 
 async fn kadmind(args: Args) {

@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{watch, Mutex, Notify};
-use tokio::task::AbortHandle;
+use tokio::sync::{watch, Mutex, Notify, Semaphore};
+use tokio::task::{AbortHandle, JoinSet};
 
 use super::{Kdc, PrincipalStore, RequestSummary, Transport};
 use crate::types::error_codes::KRB_ERR_FIELD_TOOLONG;
@@ -21,6 +21,9 @@ use crate::types::{AsReq, TgsReq};
 
 /// MIT `MAX_DGRAM_SIZE` (osconf.hin:113): UDP receive buffer size.
 const MAX_DGRAM_SIZE: usize = 65536;
+/// UDP requests handled concurrently per socket; further datagrams wait in
+/// the kernel receive buffer until a slot frees up.
+const MAX_UDP_IN_FLIGHT: usize = 256;
 /// Per-connection buffer (net-server.c:1278): 1 MiB, of which 4 bytes are
 /// the length prefix.
 const MAX_TCP_MESSAGE: u32 = 1024 * 1024 - 4;
@@ -209,17 +212,28 @@ pub async fn serve_udp<K: KdcService>(kdc: Arc<K>, socket: UdpSocket) -> io::Res
     serve_udp_with(kdc, socket, ServeOptions::default()).await
 }
 
-/// [`serve_udp`] with a request logger and/or shutdown signal.
+/// [`serve_udp`] with a request logger and/or shutdown signal. Up to
+/// [`MAX_UDP_IN_FLIGHT`] datagrams are handled concurrently; on shutdown
+/// the socket stops receiving and this future completes once the requests
+/// already received have been answered.
 pub async fn serve_udp_with<K: KdcService>(
     kdc: Arc<K>,
     socket: UdpSocket,
     mut options: ServeOptions,
 ) -> io::Result<()> {
+    let socket = Arc::new(socket);
+    let slots = Arc::new(Semaphore::new(MAX_UDP_IN_FLIGHT));
+    let mut tasks = JoinSet::new();
     let mut buf = vec![0u8; MAX_DGRAM_SIZE];
     loop {
+        while tasks.try_join_next().is_some() {}
+        let permit = tokio::select! {
+            p = Arc::clone(&slots).acquire_owned() => p.expect("semaphore never closed"),
+            () = shutdown_requested(&mut options.shutdown) => break,
+        };
         let received = tokio::select! {
             r = socket.recv_from(&mut buf) => r,
-            () = shutdown_requested(&mut options.shutdown) => return Ok(()),
+            () = shutdown_requested(&mut options.shutdown) => break,
         };
         let (n, peer) = match received {
             Ok(v) => v,
@@ -228,22 +242,33 @@ pub async fn serve_udp_with<K: KdcService>(
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
             Err(e) => return Err(e),
         };
-        let (reply, summary) = kdc
-            .handle_summarized_from(&buf[..n], Transport::Udp, Some(peer))
-            .await;
-        if let (Some(log), Some(summary)) = (&options.logger, &summary) {
-            log(summary, &Peer::Inet(peer));
-        }
-        // A dropped repeat or a discarded request gets no reply
-        // (net-server.c process_packet_response).
-        if summary.as_ref().and_then(|s| s.lookaside) == Some(super::LookasideHit::Dropped)
-            || reply.is_empty()
-        {
-            continue;
-        }
-        // MIT logs and drops on send failure (net-server.c:1112-1124).
-        let _ = socket.send_to(&reply, peer).await;
+        let request = buf[..n].to_vec();
+        let (kdc, socket, logger) = (
+            Arc::clone(&kdc),
+            Arc::clone(&socket),
+            options.logger.clone(),
+        );
+        tasks.spawn(async move {
+            let _permit = permit;
+            let (reply, summary) = kdc
+                .handle_summarized_from(&request, Transport::Udp, Some(peer))
+                .await;
+            if let (Some(log), Some(summary)) = (&logger, &summary) {
+                log(summary, &Peer::Inet(peer));
+            }
+            // A dropped repeat or a discarded request gets no reply
+            // (net-server.c process_packet_response).
+            if summary.as_ref().and_then(|s| s.lookaside) == Some(super::LookasideHit::Dropped)
+                || reply.is_empty()
+            {
+                return;
+            }
+            // MIT logs and drops on send failure (net-server.c:1112-1124).
+            let _ = socket.send_to(&reply, peer).await;
+        });
     }
+    while tasks.join_next().await.is_some() {}
+    Ok(())
 }
 
 /// Serve TCP requests on `listener` until the listener itself fails.

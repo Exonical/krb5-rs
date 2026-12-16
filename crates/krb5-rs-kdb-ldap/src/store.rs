@@ -215,12 +215,14 @@ impl LdapStore {
         Ok(())
     }
 
-    /// `search_princ` + `populate_krb5_db_entry` (ldap_principal2.c:105-280).
-    pub async fn search_raw(
+    /// `search_princ` (ldap_principal2.c:105-160): the principal's entry,
+    /// with only `attrs` requested.
+    pub(crate) async fn search_entry(
         &self,
         name: &PrincipalName,
         realm: &str,
-    ) -> Result<Option<Found>, StoreError> {
+        attrs: &[&str],
+    ) -> Result<Option<SearchEntry>, StoreError> {
         if realm != self.inner.realm {
             return Ok(None);
         }
@@ -234,9 +236,7 @@ impl LdapStore {
         };
         let mut h = self.inner.pool.get().await?;
         for base in p.search_bases() {
-            let r = h
-                .search(&base, scope, &filter, PRINCIPAL_ATTRS.to_vec())
-                .await;
+            let r = h.search(&base, scope, &filter, attrs.to_vec()).await;
             let (rs, _) = match r.and_then(|r| r.non_error()) {
                 Ok(v) => v,
                 Err(ldap3::LdapError::LdapResult { result }) if result.rc == 32 => continue,
@@ -253,23 +253,32 @@ impl LdapStore {
                     ),
                 ));
             }
-            let Some(re) = rs.into_iter().next() else {
-                continue;
-            };
-            let se = SearchEntry::construct(re);
-            let dn = se.dn.clone();
-            let a = attrs_of(se);
-            let (pname, prealm) = match a.first("krbcanonicalname") {
-                Some(c) => ldap_parse_name(c)?,
-                None => (name.clone(), realm.to_string()),
-            };
-            let meta = entry_meta(&dn, &a);
-            let mut entry = mit_entry(&a, pname, prealm)?;
-            drop(h);
-            self.apply_tkt_policy(&meta, &mut entry).await?;
-            return Ok(Some(Found { meta, entry }));
+            if let Some(re) = rs.into_iter().next() {
+                return Ok(Some(SearchEntry::construct(re)));
+            }
         }
         Ok(None)
+    }
+
+    /// `search_princ` + `populate_krb5_db_entry` (ldap_principal2.c:105-280).
+    pub async fn search_raw(
+        &self,
+        name: &PrincipalName,
+        realm: &str,
+    ) -> Result<Option<Found>, StoreError> {
+        let Some(se) = self.search_entry(name, realm, &PRINCIPAL_ATTRS).await? else {
+            return Ok(None);
+        };
+        let dn = se.dn.clone();
+        let a = attrs_of(se);
+        let (pname, prealm) = match a.first("krbcanonicalname") {
+            Some(c) => ldap_parse_name(c)?,
+            None => (name.clone(), realm.to_string()),
+        };
+        let meta = entry_meta(&dn, &a);
+        let mut entry = mit_entry(&a, pname, prealm)?;
+        self.apply_tkt_policy(&meta, &mut entry).await?;
+        Ok(Some(Found { meta, entry }))
     }
 
     /// `krb5_read_tkt_policy` (ldap_principal2.c:1565-1613).
