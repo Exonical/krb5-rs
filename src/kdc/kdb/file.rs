@@ -747,11 +747,12 @@ impl FileStore {
             return Ok(());
         }
         let (stamp, file) = read_file(&self.path)?;
-        self.install(stamp, file)
+        self.install(checked, stamp, file)
     }
 
-    /// Make `file`, as read or just written at `stamp`, the cache.
-    fn install(&self, stamp: Stamp, file: KdbFile) -> Result<(), StoreError> {
+    /// Make `file`, as read or just written at `stamp`, the cache, as
+    /// checked at `checked` (see `checked_at`).
+    fn install(&self, checked: u64, stamp: Stamp, file: KdbFile) -> Result<(), StoreError> {
         if let Some(km) = file
             .principals
             .iter()
@@ -863,15 +864,6 @@ impl FileStore {
         realm: &str,
         update: &AuthStateUpdate,
     ) -> Result<AuthState, StoreError> {
-        off_runtime(|| self.apply_lockout_blocking(name, realm, update))
-    }
-
-    fn apply_lockout_blocking(
-        &self,
-        name: &PrincipalName,
-        realm: &str,
-        update: &AuthStateUpdate,
-    ) -> Result<AuthState, StoreError> {
         let key = store_key(name, realm);
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = self.lock_waiting()?;
@@ -889,7 +881,8 @@ impl FileStore {
         let stored = lockout_of(record);
         file.serial = Some(file.serial.unwrap_or(0) + 1);
         write_atomic(&self.path, &file)?;
-        self.install(stamp_of(&self.path)?, file)?;
+        let checked = self.since_epoch().saturating_add(1);
+        self.install(checked, stamp_of(&self.path)?, file)?;
         Ok(stored)
     }
 
@@ -927,14 +920,6 @@ impl FileStore {
         log: Log<'_>,
         f: impl FnOnce(&mut KdbFile) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
-        off_runtime(|| self.modify_file_blocking(log, f))
-    }
-
-    fn modify_file_blocking<R>(
-        &self,
-        log: Log<'_>,
-        f: impl FnOnce(&mut KdbFile) -> Result<R, StoreError>,
-    ) -> Result<R, StoreError> {
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let ulog = self.ulog.as_ref().filter(|_| !matches!(log, Log::Off));
         let held = ulog.map(Ulog::lock).transpose()?;
@@ -953,7 +938,8 @@ impl FileStore {
         }
         file.serial = Some(file.serial.unwrap_or(0) + 1);
         write_atomic(&self.path, &file)?;
-        self.install(stamp_of(&self.path)?, file)?;
+        let checked = self.since_epoch().saturating_add(1);
+        self.install(checked, stamp_of(&self.path)?, file)?;
         if let (Some(ulog), Some(held)) = (ulog, &held) {
             if reset {
                 ulog.init_header_locked(held)?;
@@ -1693,7 +1679,10 @@ impl AuthStateStore for FileStore {
         realm: &str,
         update: &AuthStateUpdate,
     ) -> impl std::future::Future<Output = Result<AuthState, StoreError>> + Send {
-        std::future::ready(self.apply_lockout(name, realm, update))
+        // The KDC's lockout write fsyncs the whole file; keep it off the
+        // worker. Not done for kadmind's writes, whose `LocalSet` forbids
+        // `block_in_place`.
+        std::future::ready(off_runtime(|| self.apply_lockout(name, realm, update)))
     }
 }
 
