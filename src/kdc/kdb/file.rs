@@ -881,8 +881,12 @@ impl FileStore {
 
     /// Take the write lock (`<path>.lock`) until the guard drops, so no
     /// file-store writer changes the database meanwhile (klmdb migration).
+    /// The next read checks the file, so it sees writes committed before
+    /// the lock was taken.
     pub fn write_lock(&self) -> Result<impl Drop, StoreError> {
-        self.lock()
+        let guard = self.lock()?;
+        self.checked_at.store(0, Ordering::Release);
+        Ok(guard)
     }
 
     /// Run `f` over the on-disk principal list under the write lock.
@@ -2202,6 +2206,18 @@ mod tests {
             failcnt_interval: 0,
             last_admin_unlock: None,
         }
+    }
+
+    #[test]
+    fn reads_under_the_write_lock_see_writes_committed_before_it() {
+        let path = temp("write_lock_fresh");
+        let master = master_key_from_password("R", "m", 18).expect("master");
+        let a = FileStore::create(&path, "R", &master).expect("create");
+        let b = FileStore::open(&path, &master).expect("open");
+        assert_eq!(b.export_records().expect("export").0.len(), 2);
+        a.create_record(user("late"), None).expect("late");
+        let _lock = b.write_lock().expect("lock");
+        assert_eq!(b.export_records().expect("export").0.len(), 3);
     }
 
     #[test]
