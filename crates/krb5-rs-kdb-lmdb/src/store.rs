@@ -11,8 +11,9 @@ use krb5_rs::kdc::kdb::mit::ulog::{
     entry_from_update, lock_ulog, log_held, logged_update, reset_ulog, Ulog, Update,
 };
 use krb5_rs::kdc::kdb::mit::{
-    decode_lockout, encode_lockout, merge_policy, merge_record, new_entry, policy_from_entry,
-    record_from_entry, unparse_name, update_tl_data, MitEntry, MitPolicy, TlData, ACTKVNO, MKVNO,
+    decode_lockout, encode_lockout, merge_policy, merge_record, new_entry, parse_name,
+    policy_from_entry, record_from_entry, unparse_name, update_tl_data, MitEntry, MitPolicy,
+    TlData, ACTKVNO, MKVNO,
 };
 use krb5_rs::kdc::kdb::FileStore;
 use krb5_rs::kdc::{
@@ -777,6 +778,28 @@ impl LmdbStore {
             records.push(record_from_entry(&entry, &self.master_keys())?);
         }
         Ok(records)
+    }
+
+    /// Every principal's name and realm in key order, parsed from the keys
+    /// alone (no values, lockout records or master keys are read).
+    pub fn principal_names(&self) -> Result<Vec<(PrincipalName, String)>, StoreError> {
+        let txn = self
+            .inner
+            .main_env
+            .read_txn()
+            .map_err(|e| backend("opening principal iteration transaction", e))?;
+        let iter = self
+            .inner
+            .principal_db
+            .lazily_decode_data()
+            .iter(&txn)
+            .map_err(|e| backend("iterating principals", e))?;
+        let mut names = Vec::new();
+        for item in iter {
+            let (key, _) = item.map_err(|e| backend("reading principal iteration", e))?;
+            names.push(parse_name(key)?);
+        }
+        Ok(names)
     }
 
     fn get_policy_sync(&self, name: &str) -> Result<Option<Policy>, StoreError> {
@@ -1977,6 +2000,10 @@ impl AdminStore for LmdbStore {
         self.list_records_sync()
     }
 
+    async fn list_principal_names(&self) -> Result<Vec<(PrincipalName, String)>, StoreError> {
+        self.principal_names()
+    }
+
     async fn get_policy(&self, name: &str) -> Result<Option<Policy>, StoreError> {
         self.get_policy_sync(name)
     }
@@ -2099,6 +2126,13 @@ impl AdminStore for CallerStore {
         &self,
     ) -> impl std::future::Future<Output = Result<Vec<PrincipalRecord>, StoreError>> + Send {
         self.store.list_principals()
+    }
+
+    fn list_principal_names(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(PrincipalName, String)>, StoreError>> + Send
+    {
+        self.store.list_principal_names()
     }
 
     fn get_policy(
@@ -2302,6 +2336,33 @@ mod tests {
             master_key_from_password("LMDB.TEST", "master password", 18).expect("master key");
         let store = LmdbStore::create(&test_config(path), &master).expect("create LMDB");
         (store, master)
+    }
+
+    #[tokio::test]
+    async fn principal_names_match_the_full_listings() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (store, _) = test_store(&directory.path().join("principal"));
+        for n in ["carol", "alice", "bob"] {
+            store
+                .create_principal(principal(n), None)
+                .await
+                .expect("create");
+        }
+        let raw: Vec<_> = store
+            .raw_entries()
+            .expect("entries")
+            .into_iter()
+            .map(|e| (e.principal, e.realm))
+            .collect();
+        assert_eq!(store.principal_names().expect("names"), raw);
+        let listed: Vec<_> = store
+            .list_principals()
+            .await
+            .expect("records")
+            .into_iter()
+            .map(|r| (r.entry.name, r.entry.realm))
+            .collect();
+        assert_eq!(store.list_principal_names().await.expect("names"), listed);
     }
 
     #[tokio::test]

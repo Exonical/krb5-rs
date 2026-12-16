@@ -617,14 +617,7 @@ impl Kadm5 {
             return kadm5::names_ret(api, code::AUTH_LIST, &[]);
         }
         let names: Result<Vec<Vec<u8>>, String> = if princs {
-            self.store
-                .raw_entries()
-                .map(|es| {
-                    es.iter()
-                        .map(|e| krb5_rs::kdc::kdb::mit::unparse_name(&e.principal, &e.realm))
-                        .collect()
-                })
-                .map_err(|e| e.to_string())
+            self.store.principal_names().map_err(|e| e.to_string())
         } else {
             self.store
                 .policy_names_sync()

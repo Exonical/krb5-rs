@@ -84,6 +84,21 @@ async fn create_and_reopen(hash: bool) {
 
     let store = Db2Store::open(&config, &master).expect("reopen");
     assert_eq!(store.list_principals().await.unwrap().len(), 2 + 199);
+    let listed: Vec<_> = store
+        .list_principals()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.entry.name, r.entry.realm))
+        .collect();
+    assert_eq!(store.list_principal_names().await.unwrap(), listed);
+    let raw: Vec<_> = store
+        .raw_entries()
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.principal, e.realm))
+        .collect();
+    assert_eq!(store.principal_names().unwrap(), raw);
     assert!(store
         .lookup(&PrincipalName::new_principal("user5"), REALM)
         .await

@@ -1050,10 +1050,10 @@ impl<S: AdminStore> AdminOps<S> {
     pub async fn list_principals(&self) -> Result<Vec<String>, StoreError> {
         let mut out: Vec<String> = self
             .store
-            .list_principals()
+            .list_principal_names()
             .await?
             .iter()
-            .map(|r| format!("{}@{}", r.entry.name, r.entry.realm))
+            .map(|(name, realm)| format!("{name}@{realm}"))
             .collect();
         out.sort();
         Ok(out)

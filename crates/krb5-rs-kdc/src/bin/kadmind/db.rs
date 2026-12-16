@@ -179,17 +179,23 @@ impl Db {
         }
     }
 
-    pub fn raw_entries(&self) -> Result<Vec<MitEntry>, StoreError> {
-        match self {
-            Db::Lmdb(s) => s.raw_entries(),
+    /// Every unparsed principal name, in the backend's dump order, without
+    /// loading the entries.
+    pub fn principal_names(&self) -> Result<Vec<Vec<u8>>, StoreError> {
+        let names = match self {
+            Db::Lmdb(s) => s.principal_names(),
             #[cfg(feature = "kdb2")]
-            Db::Db2(s) => s.raw_entries(),
-            Db::File(s) => s.mit_entries(),
+            Db::Db2(s) => s.principal_names(),
+            Db::File(s) => s.principal_names(),
             #[cfg(feature = "cockroach")]
-            Db::Cockroach(s) => wait(s.raw_entries()),
+            Db::Cockroach(s) => wait(s.principal_names()),
             #[cfg(feature = "kldap")]
-            Db::Ldap(s) => wait(s.raw_entries()),
-        }
+            Db::Ldap(s) => wait(s.principal_names()),
+        }?;
+        Ok(names
+            .iter()
+            .map(|(name, realm)| krb5_rs::kdc::kdb::mit::unparse_name(name, realm))
+            .collect())
     }
 
     pub fn policy_names_sync(&self) -> Result<Vec<String>, StoreError> {
@@ -374,6 +380,23 @@ macro_rules! delegate_admin_store {
                         $crdb => $c.list_principals().await,
                         #[cfg(feature = "kldap")]
                         $ldap => $d.list_principals().await,
+                    }
+                }
+            }
+
+            fn list_principal_names(
+                &self,
+            ) -> impl Future<Output = Result<Vec<(PrincipalName, String)>, StoreError>> + Send {
+                async move {
+                    match self {
+                        $lmdb => $l.list_principal_names().await,
+                        #[cfg(feature = "kdb2")]
+                        $db2 => $b.list_principal_names().await,
+                        $file => $f.list_principal_names().await,
+                        #[cfg(feature = "cockroach")]
+                        $crdb => $c.list_principal_names().await,
+                        #[cfg(feature = "kldap")]
+                        $ldap => $d.list_principal_names().await,
                     }
                 }
             }

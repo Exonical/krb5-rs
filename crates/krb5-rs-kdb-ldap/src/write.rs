@@ -288,6 +288,44 @@ impl LdapStore {
         Ok(found)
     }
 
+    /// The names [`LdapStore::list_raw`] lists, in the same order, fetching
+    /// only `krbPrincipalName`.
+    pub async fn principal_names(&self) -> Result<Vec<(PrincipalName, String)>, StoreError> {
+        let p = self.inner.params.clone();
+        let scope = if p.search_scope == SCOPE_ONE {
+            Scope::OneLevel
+        } else {
+            Scope::Subtree
+        };
+        let filter = format!("{FILTER}*))");
+        let mut found = Vec::new();
+        for base in p.search_bases() {
+            let rs = {
+                let mut h = self.inner.pool.get().await?;
+                match h
+                    .search(&base, scope, &filter, vec!["krbprincipalname"])
+                    .await
+                    .and_then(|r| r.non_error())
+                {
+                    Ok((rs, _)) => rs,
+                    Err(ldap3::LdapError::LdapResult { result }) if result.rc == 32 => continue,
+                    Err(e) => return Err(ldap_err("search", e)),
+                }
+            };
+            for re in rs {
+                let se = SearchEntry::construct(re);
+                let dn = se.dn.clone();
+                for n in &entry_meta(&dn, &attrs_of(se)).names {
+                    let (pname, prealm) = ldap_parse_name(n)?;
+                    if prealm == self.inner.realm {
+                        found.push((pname, prealm));
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Every principal with its keys decrypted.
     pub async fn list_records(&self) -> Result<Vec<PrincipalRecord>, StoreError> {
         let keys = self.master_keys();

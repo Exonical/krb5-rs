@@ -751,6 +751,48 @@ async fn admin_writes_reread_the_master_key_list_another_store_changed() {
 
 #[tokio::test]
 #[ignore = "needs the CockroachDB test cluster"]
+async fn principal_names_match_the_full_listings() {
+    let (db, store) = TestDb::with_realm("principal_names").await;
+    let other = CockroachStore::connect(db.admin(), master(), "OTHER.TEST")
+        .await
+        .expect("connect other");
+    other.create_realm(&[18]).await.expect("create other realm");
+    for n in ["carol", "alice", "bob"] {
+        ops(&store)
+            .add_principal(&name(n), REALM, Some("pw"), &plain())
+            .await
+            .expect("add");
+    }
+    ops(&other)
+        .add_principal(&name("dave"), "OTHER.TEST", Some("pw"), &plain())
+        .await
+        .expect("add other");
+    ops(&store)
+        .delete_principal(&name("bob"), REALM)
+        .await
+        .expect("delete");
+    let raw: Vec<_> = store
+        .raw_entries()
+        .await
+        .expect("entries")
+        .into_iter()
+        .map(|e| (e.principal, e.realm))
+        .collect();
+    assert_eq!(store.principal_names().await.expect("names"), raw);
+    let listed: Vec<_> = store
+        .list_principals()
+        .await
+        .expect("records")
+        .into_iter()
+        .map(|r| (r.entry.name, r.entry.realm))
+        .collect();
+    assert!(listed.iter().any(|(_, r)| r == "OTHER.TEST"));
+    assert_eq!(store.list_principal_names().await.expect("names"), listed);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "needs the CockroachDB test cluster"]
 async fn raw_entries_round_trip_aliases_strings_and_renames_like_mit() {
     use krb5_rs::kdc::kdb::mit::{
         set_mod_princ, set_string_attr, string_attributes, MitEntry, TlData, STRING_ATTRS,
