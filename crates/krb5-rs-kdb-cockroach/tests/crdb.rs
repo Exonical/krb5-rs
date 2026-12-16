@@ -1742,6 +1742,88 @@ async fn a_truncated_batch_materializes_entities_at_its_checkpoint() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+#[ignore = "needs the CockroachDB test cluster"]
+async fn a_poll_materializes_each_changed_entity_once_in_commit_order() {
+    let (db, store) = TestDb::with_realm("batchmaterialize").await;
+    let source = CockroachStore::connect(db.replica(), master(), REALM)
+        .await
+        .expect("source");
+    let s0 = source
+        .poll(ReplicationTs::ZERO, 1000)
+        .await
+        .expect("initial poll")
+        .batch
+        .upto;
+
+    let o = ops(&store);
+    o.add_policy(PolicyChange::default().into_policy("gone"))
+        .await
+        .expect("add policy gone");
+    o.add_policy(PolicyChange::default().into_policy("kept"))
+        .await
+        .expect("add policy kept");
+    for who in ["x", "y", "z"] {
+        o.add_principal(&name(who), REALM, Some("pw"), &plain())
+            .await
+            .expect("add");
+    }
+    o.delete_principal(&name("y"), REALM)
+        .await
+        .expect("delete y");
+    o.delete_policy("gone").await.expect("delete policy gone");
+    o.modify_principal(
+        &name("x"),
+        REALM,
+        &PrincipalOptions {
+            max_life: Some(Some(Duration::from_secs(7200))),
+            ..plain()
+        },
+    )
+    .await
+    .expect("modify x");
+
+    let poll = source.poll(s0, 1000).await.expect("poll");
+    assert!(!poll.truncated);
+    let ids: Vec<String> = poll
+        .batch
+        .changes
+        .iter()
+        .filter_map(|change| match change {
+            Change::UpsertPrincipal { principal, .. } => Some(format!("+{}", principal.name)),
+            Change::DeletePrincipal { name, .. } => Some(format!("-{name}")),
+            Change::UpsertPolicy { policy, .. } => Some(format!("+policy:{}", policy.name)),
+            Change::DeletePolicy { name, .. } => Some(format!("-policy:{name}")),
+            _ => None,
+        })
+        .filter(|id| !id.contains("kadmin") && !id.contains("krbtgt"))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "+policy:kept".to_string(),
+            format!("+{}", name("z")),
+            format!("-{}", name("y")),
+            "-policy:gone".to_string(),
+            format!("+{}", name("x")),
+        ],
+        "{:?}",
+        poll.batch
+    );
+    assert!(poll
+        .batch
+        .changes
+        .windows(2)
+        .all(|w| w[0].version() <= w[1].version()));
+    assert!(poll.batch.changes.iter().any(|change| matches!(
+        change,
+        Change::UpsertPrincipal { principal, .. }
+            if principal.name == name("x") && principal.max_life == Some(7200)
+    )));
+
+    db.drop_db().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the CockroachDB test cluster"]
 async fn a_snapshot_plus_changes_since_equals_the_final_state_under_concurrent_writes() {
