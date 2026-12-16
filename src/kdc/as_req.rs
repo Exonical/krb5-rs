@@ -883,7 +883,9 @@ impl<S: PrincipalStore> Kdc<S> {
                 cipher: OctetString::from(cipher),
             },
         });
-        Ok(rasn::der::encode(&rep)?)
+        let der = rasn::der::encode(&rep)?;
+        ctx.issued_reply = Some(super::summary::ReplyFields::issued(&rep.0));
+        Ok(der)
     }
 }
 

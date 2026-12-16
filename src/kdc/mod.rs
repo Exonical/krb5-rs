@@ -90,7 +90,9 @@ use std::sync::Arc;
 use store::{DynAuthState, DynGate, DynPolicies};
 
 use db::KvnoSel;
-use error::{build_krb_error, krbtgt_name, ErrorContext, Failure, KdcError};
+use error::{
+    build_krb_error, build_krb_error_logged, krbtgt_name, ErrorContext, Failure, KdcError,
+};
 use policy::{secs, RealmLimits};
 
 use crate::crypto::find_etype;
@@ -334,10 +336,36 @@ impl<S: PrincipalStore> KdcBuilder<S> {
 
 /// What a processed request leaves for the request log besides its reply.
 struct Logged {
+    /// The decoded AS-REQ or TGS-REQ.
+    request: Option<(RequestKind, KdcReq)>,
+    /// The reply's log fields, captured while building it.
+    reply: Option<summary::ReplyFields>,
     /// The issued ticket's authtime and session enctype.
     issued: Option<(i64, i32)>,
     /// The failure's [`KdcError::detail`].
     detail: Option<String>,
+}
+
+/// A request [`Kdc::dispatch`] answered with a ticket.
+struct Dispatched {
+    reply: Vec<u8>,
+    /// The reply's log fields, when captured.
+    fields: Option<summary::ReplyFields>,
+    /// The issued ticket's authtime and session enctype.
+    issued: Option<(i64, i32)>,
+}
+
+/// Decode an AS-REQ or TGS-REQ (`true` for an AS-REQ).
+fn decode_kdc_req(request: &[u8]) -> Result<(KdcReq, bool), KdcError> {
+    match request.first() {
+        Some(&TAG_TGS_REQ) => rasn::der::decode::<TgsReq>(request)
+            .map(|r| (r.0, false))
+            .map_err(|e| KdcError::generic_from("ASN1_DECODE", e)),
+        Some(&TAG_AS_REQ) => rasn::der::decode::<AsReq>(request)
+            .map(|r| (r.0, true))
+            .map_err(|e| KdcError::generic_from("ASN1_DECODE", e)),
+        _ => Err(KdcError::new(KRB_AP_ERR_MSG_TYPE, "BAD_MESSAGE_TYPE")),
+    }
 }
 
 impl<S: PrincipalStore> Kdc<S> {
@@ -426,25 +454,47 @@ impl<S: PrincipalStore> Kdc<S> {
         now: DateTime<Utc>,
         peer: Option<std::net::SocketAddr>,
     ) -> (Vec<u8>, Logged) {
-        match self.dispatch(request, now, peer).await {
-            Ok((reply, issued)) => (
-                reply,
+        let (decoded, result) = match decode_kdc_req(request) {
+            Ok((req, is_as)) => {
+                let result = self.dispatch(&req, is_as, request, now, peer).await;
+                let kind = if is_as {
+                    RequestKind::As
+                } else {
+                    RequestKind::Tgs
+                };
+                (Some((kind, req)), result)
+            }
+            Err(err) => (
+                None,
+                Err(Box::new(Failure {
+                    err,
+                    ctx: self.local_context(),
+                })),
+            ),
+        };
+        match result {
+            Ok(done) => (
+                done.reply,
                 Logged {
-                    issued,
+                    request: decoded,
+                    reply: done.fields,
+                    issued: done.issued,
                     detail: None,
                 },
             ),
             // A discarded request gets no reply (do_as_req.c:372).
             Err(f) => {
-                let reply = if f.err.code == securid_sam2::KDC_ERR_DISCARD {
-                    Vec::new()
+                let (reply, fields) = if f.err.code == securid_sam2::KDC_ERR_DISCARD {
+                    (Vec::new(), None)
                 } else {
-                    build_krb_error(&f.err, &f.ctx, now)
+                    build_krb_error_logged(&f.err, &f.ctx, now)
                 };
                 let detail = f.err.detail;
                 (
                     reply,
                     Logged {
+                        request: decoded,
+                        reply: fields,
                         issued: None,
                         detail,
                     },
@@ -478,11 +528,15 @@ impl<S: PrincipalStore> Kdc<S> {
     ) -> (Vec<u8>, RequestSummary) {
         let now = self.now();
         // finish_dispatch (dispatch.c:54-63) applies to cached replies too.
-        let datagram = |reply: Vec<u8>| match transport {
-            Transport::Udp if reply.len() > self.config.max_dgram_reply_size => {
+        let too_big = |reply: &[u8]| {
+            transport == Transport::Udp && reply.len() > self.config.max_dgram_reply_size
+        };
+        let datagram = |reply: Vec<u8>| {
+            if too_big(&reply) {
                 self.bare_error(KRB_ERR_RESPONSE_TOO_BIG, self.now())
+            } else {
+                reply
             }
-            _ => reply,
         };
         if let Some(hit) = self.lookaside.check(request) {
             let (reply, hit) = match hit {
@@ -512,8 +566,17 @@ impl<S: PrincipalStore> Kdc<S> {
         } else {
             pending.finish(&reply, self.now().timestamp());
         }
+        // The captured reply fields describe the reply unless it was replaced.
+        let reply_fields = logged.reply.filter(|_| !too_big(&reply));
         let reply = datagram(reply);
-        let mut summary = RequestSummary::new(request, &reply, transport);
+        let request_fields = logged
+            .request
+            .as_ref()
+            .map_or_else(summary::RequestFields::unknown, |(kind, req)| {
+                summary::RequestFields::new(*kind, req)
+            });
+        let mut summary =
+            RequestSummary::from_parts(request_fields, reply_fields, &reply, transport);
         match (&summary.outcome, logged.issued) {
             (Outcome::Issued, Some((authtime, ses))) => {
                 summary.authtime = Some(authtime);
@@ -545,14 +608,15 @@ impl<S: PrincipalStore> Kdc<S> {
         build_krb_error(&err, &self.local_context(), now)
     }
 
-    /// MIT `dispatch` (dispatch.c:89-175).
+    /// MIT `dispatch` (dispatch.c:89-175) for a decoded request.
     async fn dispatch(
         &self,
+        decoded: &KdcReq,
+        is_as: bool,
         request: &[u8],
         now: DateTime<Utc>,
         peer: Option<std::net::SocketAddr>,
-    ) -> Result<(Vec<u8>, Option<(i64, i32)>), Box<Failure>> {
-        let local = self.local_context();
+    ) -> Result<Dispatched, Box<Failure>> {
         let fail = |err: KdcError, ctx: &ErrorContext| {
             Box::new(Failure {
                 err,
@@ -560,24 +624,7 @@ impl<S: PrincipalStore> Kdc<S> {
             })
         };
 
-        let (decoded, is_as): (KdcReq, bool) = match request.first() {
-            Some(&TAG_TGS_REQ) => match rasn::der::decode::<TgsReq>(request) {
-                Ok(r) => (r.0, false),
-                Err(e) => return Err(fail(KdcError::generic_from("ASN1_DECODE", e), &local)),
-            },
-            Some(&TAG_AS_REQ) => match rasn::der::decode::<AsReq>(request) {
-                Ok(r) => (r.0, true),
-                Err(e) => return Err(fail(KdcError::generic_from("ASN1_DECODE", e), &local)),
-            },
-            _ => {
-                return Err(fail(
-                    KdcError::new(KRB_AP_ERR_MSG_TYPE, "BAD_MESSAGE_TYPE"),
-                    &local,
-                ))
-            }
-        };
-
-        let mut ctx = self.request_context(&decoded, is_as);
+        let mut ctx = self.request_context(decoded, is_as);
         if decoded.pvno != 5 {
             return Err(fail(KdcError::new(KDC_ERR_BAD_PVNO, "BAD_PVNO"), &ctx));
         }
@@ -588,22 +635,27 @@ impl<S: PrincipalStore> Kdc<S> {
             ));
         }
 
-        let audit_seed = (!self.audit.is_empty()).then(|| self.kau_seed(is_as, &decoded, peer));
+        let audit_seed = (!self.audit.is_empty()).then(|| self.kau_seed(is_as, decoded, peer));
         let result = if is_as {
-            self.process_as_req(&decoded, request, now, &mut ctx).await
+            self.process_as_req(decoded, request, now, &mut ctx).await
         } else {
-            self.process_tgs_req(&decoded, request, now, &mut ctx).await
+            self.process_tgs_req(decoded, request, now, &mut ctx).await
         };
         if let Some(st) = audit_seed {
-            self.kau_request(is_as, &decoded, &ctx, st, &result);
+            self.kau_request(is_as, decoded, &ctx, st, &result);
         }
         let issued = ctx
             .audit_tkt
             .as_ref()
             .map(|t| (t.authtime.timestamp(), t.key.keytype));
-        result
-            .map(|reply| (reply, issued))
-            .map_err(|err| Box::new(Failure { err, ctx }))
+        match result {
+            Ok(reply) => Ok(Dispatched {
+                reply,
+                fields: ctx.issued_reply.take(),
+                issued,
+            }),
+            Err(err) => Err(Box::new(Failure { err, ctx })),
+        }
     }
 
     /// `kau_as_req`, `kau_tgs_req`, `kau_s4u2self`, `kau_s4u2proxy` and
@@ -786,6 +838,7 @@ impl<S: PrincipalStore> Kdc<S> {
             audit_second: None,
             audit_s4u_user: None,
             audit_stage: plugins::AuditStage::AuthnReqCl,
+            issued_reply: None,
         }
     }
 
@@ -816,6 +869,7 @@ impl<S: PrincipalStore> Kdc<S> {
             audit_second: None,
             audit_s4u_user: None,
             audit_stage: plugins::AuditStage::AuthnReqCl,
+            issued_reply: None,
         }
     }
 
