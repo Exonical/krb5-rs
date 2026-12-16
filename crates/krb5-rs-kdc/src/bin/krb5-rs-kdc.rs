@@ -1458,6 +1458,7 @@ fn main() {
             std::process::exit(1);
         });
     runtime.block_on(daemon_main(cli, st, krb5_conf_explicit, config_explicit));
+    klog::flush();
 }
 
 async fn daemon_main(cli: Cli, st: Startup, krb5_conf_explicit: bool, config_explicit: bool) {
