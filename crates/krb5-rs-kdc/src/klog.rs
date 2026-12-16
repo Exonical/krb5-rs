@@ -586,6 +586,14 @@ pub fn reopen() {
     }
 }
 
+/// Wait until the installed logger has written every queued line, before
+/// the daemon exits.
+pub fn flush() {
+    if let Some(k) = KLOG.get() {
+        k.flush();
+    }
+}
+
 /// Collects an event's message and other fields.
 #[derive(Default)]
 struct Fields {
