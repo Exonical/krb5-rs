@@ -278,6 +278,9 @@ pub trait Audit: Send + Sync {
     fn kdc_start(&self, _success: bool) {}
     /// `kdc_stop`.
     fn kdc_stop(&self, _success: bool) {}
+    /// Waits until every event logged so far has been delivered, for a KDC
+    /// about to exit without `kdc_stop`.
+    fn flush(&self) {}
     /// `as_req`.
     fn as_req(&self, _success: bool, _state: &AuditState) {}
     /// `tgs_req`.

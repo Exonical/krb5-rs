@@ -1370,6 +1370,9 @@ async fn run(
                     Ok(Ok(())) => io_err("a listener stopped unexpectedly"),
                     Err(e) => io_err(e),
                 };
+                for m in &audit {
+                    m.flush();
+                }
                 return Err(e);
             }
         }
