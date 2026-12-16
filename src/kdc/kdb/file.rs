@@ -32,6 +32,7 @@ use crate::kdc::store::{
     AdminStore, AuthState, AuthStateStore, AuthStateUpdate, HealthCheck, Policy, PolicyStore,
     PrincipalRecord, PrincipalStore, StoreError, StoreErrorKind,
 };
+use crate::plugin::rpc::off_runtime;
 use crate::types::{EncryptionKey, KerberosTime, PrincipalName};
 
 fn err(msg: impl Into<String>) -> StoreError {
@@ -147,10 +148,6 @@ fn key_of(p: &KdbPrincipal) -> StoreKey {
 
 fn name_of(p: &KdbPrincipal) -> Vec<u8> {
     unparse_name(&p.name, &String::from_utf8_lossy(p.realm.as_bytes()))
-}
-
-fn der<T: rasn::Encode>(value: &T) -> Result<Vec<u8>, StoreError> {
-    rasn::der::encode(value).map_err(|e| err(e.to_string()))
 }
 
 /// `record` with the kadmin client's `MOD_PRINC` and tl-data, as
@@ -658,8 +655,15 @@ impl FileStore {
     /// under a stale active key (`kdb_get_active_mkey` rereads `K/M`,
     /// `server_kdb.c:84-98`).
     fn masters_in(&self, list: &[KdbPrincipal]) -> Result<MasterKeys, StoreError> {
-        let km_name = self.master_name.clone();
-        let Some(km) = list.iter().find(|p| is_km(p, &km_name, &self.realm)) else {
+        self.masters_of(
+            list.iter()
+                .find(|p| is_km(p, &self.master_name, &self.realm)),
+        )
+    }
+
+    /// [`Self::masters_in`] for a list whose `K/M` is `km`.
+    fn masters_of(&self, km: Option<&KdbPrincipal>) -> Result<MasterKeys, StoreError> {
+        let Some(km) = km else {
             return Ok(self.master_keys());
         };
         let keys = stored_of(km)
@@ -709,11 +713,15 @@ impl FileStore {
             return Ok(());
         }
         let (stamp, file) = read_file(&self.path)?;
-        let km_name = self.master_name.clone();
+        self.install(stamp, file)
+    }
+
+    /// Make `file`, as read or just written at `stamp`, the cache.
+    fn install(&self, stamp: Stamp, file: KdbFile) -> Result<(), StoreError> {
         if let Some(km) = file
             .principals
             .iter()
-            .find(|p| is_km(p, &km_name, &self.realm))
+            .find(|p| is_km(p, &self.master_name, &self.realm))
         {
             let keys = stored_of(km)
                 .master_keys(&self.master)
@@ -819,6 +827,15 @@ impl FileStore {
         realm: &str,
         update: &AuthStateUpdate,
     ) -> Result<AuthState, StoreError> {
+        off_runtime(|| self.apply_lockout_blocking(name, realm, update))
+    }
+
+    fn apply_lockout_blocking(
+        &self,
+        name: &PrincipalName,
+        realm: &str,
+        update: &AuthStateUpdate,
+    ) -> Result<AuthState, StoreError> {
         let key = store_key(name, realm);
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = self.lock_waiting()?;
@@ -833,15 +850,11 @@ impl FileStore {
             return Ok(after);
         }
         set_lockout(record, after);
+        let stored = lockout_of(record);
         file.serial = Some(file.serial.unwrap_or(0) + 1);
         write_atomic(&self.path, &file)?;
-        self.refresh(true)?;
-        Ok(lockout_of(
-            file.principals
-                .iter()
-                .find(|p| key_of(p) == key)
-                .expect("record present"),
-        ))
+        self.install(stamp_of(&self.path)?, file)?;
+        Ok(stored)
     }
 
     /// Take the write lock (`<path>.lock`) until the guard drops, so no
@@ -874,6 +887,14 @@ impl FileStore {
         log: Log<'_>,
         f: impl FnOnce(&mut KdbFile) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
+        off_runtime(|| self.modify_file_blocking(log, f))
+    }
+
+    fn modify_file_blocking<R>(
+        &self,
+        log: Log<'_>,
+        f: impl FnOnce(&mut KdbFile) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let ulog = self.ulog.as_ref().filter(|_| !matches!(log, Log::Off));
         let held = ulog.map(Ulog::lock).transpose()?;
@@ -892,7 +913,7 @@ impl FileStore {
         }
         file.serial = Some(file.serial.unwrap_or(0) + 1);
         write_atomic(&self.path, &file)?;
-        self.refresh(true)?;
+        self.install(stamp_of(&self.path)?, file)?;
         if let (Some(ulog), Some(held)) = (ulog, &held) {
             if reset {
                 ulog.init_header_locked(held)?;
@@ -942,16 +963,12 @@ impl FileStore {
                 Ok((*reset, updates))
             }
             Log::Changes => {
-                if der(&before.policies)? != der(&after.policies)? {
+                if before.policies != after.policies {
                     return Ok((true, Vec::new()));
                 }
                 let mut updates = Vec::new();
                 for p in &after.principals {
-                    let same = match old.get(&key_of(p)) {
-                        Some(o) => der(*o)? == der(p)?,
-                        None => false,
-                    };
-                    if !same {
+                    if old.get(&key_of(p)) != Some(&p) {
                         updates.push(update(p)?);
                     }
                 }
@@ -974,35 +991,84 @@ impl FileStore {
             .ulog
             .as_ref()
             .ok_or_else(|| StoreError::backend("Iprop not enabled"))?;
-        let result = updates.iter().filter(|u| u.commit).try_for_each(|upd| {
-            self.modify_file_as(Log::Off, |file| self.replay(file, upd))?;
-            ulog.store_replayed(upd)
-        });
+        let committed: Vec<&Update> = updates.iter().filter(|u| u.commit).collect();
+        let result = (|| {
+            if committed.is_empty() {
+                return Ok(());
+            }
+            self.modify_file_as(Log::Off, |file| self.replay(file, &committed))?;
+            committed
+                .iter()
+                .try_for_each(|upd| ulog.store_replayed(upd))
+        })();
         if result.is_err() {
             let _ = ulog.init_header();
         }
         result
     }
 
-    fn replay(&self, file: &mut KdbFile, upd: &Update) -> Result<(), StoreError> {
-        let pos = file
-            .principals
-            .iter()
-            .position(|p| name_of(p) == upd.princ_name);
-        let current = pos.map(|i| file.principals.remove(i));
-        if upd.deleted {
-            return Ok(());
+    /// Apply `updates` in order to `file`, as applying each in its own write
+    /// would: an existing principal is taken out, and its new record replaces
+    /// the one with its key or goes last. Every write bumps the serial.
+    fn replay(&self, file: &mut KdbFile, updates: &[&Update]) -> Result<(), StoreError> {
+        let mut by_name: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut by_key: HashMap<StoreKey, usize> = HashMap::new();
+        for (i, p) in file.principals.iter().enumerate() {
+            by_name.entry(name_of(p)).or_insert(i);
+            by_key.entry(key_of(p)).or_insert(i);
         }
-        let keys = self.masters_in(&file.principals)?;
-        let mit = current.as_ref().map(|r| mit_of(r, &keys)).transpose()?;
-        let current = current.as_ref().map(stored_of);
-        let entry = entry_from_update(mit, upd)?;
-        let record = kdb_of_mit(&entry, current.as_ref())?;
-        let key = key_of(&record);
-        match file.principals.iter().position(|p| key_of(p) == key) {
-            Some(i) => file.principals[i] = record,
-            None => file.principals.push(record),
+        let mut slots: Vec<Option<KdbPrincipal>> = std::mem::take(&mut file.principals)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let km_key = store_key(&self.master_name, &self.realm);
+        let mut keys: Option<MasterKeys> = None;
+        for upd in updates {
+            let current = by_name
+                .remove(&upd.princ_name)
+                .and_then(|i| slots[i].take());
+            if let Some(r) = &current {
+                by_key.remove(&key_of(r));
+            }
+            if upd.deleted {
+                continue;
+            }
+            if keys.is_none() {
+                let km = by_key
+                    .get(&km_key)
+                    .and_then(|&i| slots[i].as_ref())
+                    .filter(|p| is_km(p, &self.master_name, &self.realm));
+                keys = Some(self.masters_of(km)?);
+            }
+            let mit = current
+                .as_ref()
+                .map(|r| mit_of(r, keys.as_ref().expect("master keys")))
+                .transpose()?;
+            let current = current.as_ref().map(stored_of);
+            let entry = entry_from_update(mit, upd)?;
+            let record = kdb_of_mit(&entry, current.as_ref())?;
+            if is_km(&record, &self.master_name, &self.realm) {
+                keys = None;
+            }
+            let key = key_of(&record);
+            let i = match by_key.get(&key) {
+                Some(&i) => {
+                    if let Some(old) = &slots[i] {
+                        by_name.remove(&name_of(old));
+                    }
+                    i
+                }
+                None => {
+                    slots.push(None);
+                    by_key.insert(key, slots.len() - 1);
+                    slots.len() - 1
+                }
+            };
+            by_name.insert(name_of(&record), i);
+            slots[i] = Some(record);
         }
+        file.principals = slots.into_iter().flatten().collect();
+        file.serial = Some(file.serial.unwrap_or(0) + updates.len() as u64 - 1);
         Ok(())
     }
 
@@ -2094,6 +2160,88 @@ mod tests {
             .expect("policy");
         let header = log.header().expect("header");
         assert_eq!((header.num, header.last_sno), (1, 1));
+    }
+
+    #[test]
+    fn a_replayed_batch_matches_replaying_each_update_alone() {
+        let path = temp("batch");
+        let master = master_key_from_password("R", "m", 18).expect("master");
+        let iprop = |p: &Path| IpropConfig {
+            enabled: true,
+            logfile: p.with_extension("ulog"),
+            ulogsize: 100,
+        };
+        let primary = FileStore::create(&path, "R", &master)
+            .expect("create")
+            .with_iprop(&iprop(&path))
+            .expect("ulog");
+        let changed = Some(kerberos_time(1_700_000_000));
+        for name in ["alice", "bob", "carol"] {
+            primary.create_record(user(name), changed).expect("create");
+        }
+        let (entries, policies) = primary.dump_entries().expect("dump");
+        let log = primary.ulog().expect("ulog");
+        let start = log.get_last().expect("last");
+        let replicas: Vec<FileStore> = ["batched", "single"]
+            .iter()
+            .map(|tag| {
+                let p = path.with_file_name(tag);
+                FileStore::load_dump(&p, "R", &master, &entries, &policies, false, false, None)
+                    .expect("load");
+                FileStore::open(&p, &master)
+                    .expect("open")
+                    .with_iprop(&iprop(&p))
+                    .expect("replica ulog")
+            })
+            .collect();
+        let (alice, bob) = (
+            PrincipalName::new_principal("alice"),
+            PrincipalName::new_principal("bob"),
+        );
+        primary
+            .update_record(&alice, "R", |r| {
+                r.entry.max_life = Some(std::time::Duration::from_secs(3600));
+                Ok(())
+            })
+            .expect("modify");
+        primary.create_record(user("dave"), changed).expect("dave");
+        assert!(primary.delete(&bob, "R").expect("delete"));
+        primary
+            .update_record(&alice, "R", |r| {
+                r.entry.max_life = Some(std::time::Duration::from_secs(7200));
+                Ok(())
+            })
+            .expect("modify again");
+        let (_, updates, _) = log.get_entries(&start).expect("entries");
+        assert_eq!(updates.len(), 4);
+
+        replicas[0].replay_updates(&updates).expect("batch");
+        for upd in &updates {
+            replicas[1]
+                .replay_updates(std::slice::from_ref(upd))
+                .expect("single");
+        }
+        let (_, batched) = read_file(replicas[0].path()).expect("batched");
+        let (_, single) = read_file(replicas[1].path()).expect("single");
+        assert_eq!(batched, single);
+        assert_eq!(
+            batched.principals.iter().map(name_of).collect::<Vec<_>>(),
+            single.principals.iter().map(name_of).collect::<Vec<_>>()
+        );
+        assert_eq!(replicas[0].serial(), replicas[1].serial());
+        assert_eq!(
+            replicas[0].mit_entry(&alice, "R").expect("replica alice"),
+            primary.mit_entry(&alice, "R").expect("primary alice")
+        );
+        assert_eq!(
+            replicas[0]
+                .ulog()
+                .expect("ulog")
+                .get_last()
+                .expect("last")
+                .sno,
+            log.get_last().expect("last").sno
+        );
     }
 
     #[test]

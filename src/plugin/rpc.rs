@@ -417,7 +417,7 @@ impl Drop for Conn {
 
 /// Run blocking module I/O without stalling a multi-threaded Tokio runtime's
 /// other tasks.
-fn off_runtime<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn off_runtime<T>(f: impl FnOnce() -> T) -> T {
     #[cfg(feature = "tokio")]
     if let Ok(h) = tokio::runtime::Handle::try_current() {
         if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
