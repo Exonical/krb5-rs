@@ -19,6 +19,10 @@ use crate::config::{parse_url, CockroachConfig};
 const RETRY: &str = "40001";
 const AMBIGUOUS: &str = "40003";
 
+const CLUSTER_TS: &str = "SELECT cluster_logical_timestamp()::STRING";
+const TX_START_TS: &str = "SELECT (EXTRACT(EPOCH FROM now()) * 1000000000)::INT8::STRING";
+const INSERT_MARKER: &str = "INSERT INTO transaction_markers (id, logical_id) VALUES ($1, $2)";
+
 /// Params for a statement.
 pub(crate) type Params<'a> = &'a [&'a (dyn ToSql + Sync)];
 
@@ -341,7 +345,7 @@ impl Db {
             let client = g.client();
             let result = async {
                 let row = client
-                    .query_one("SELECT cluster_logical_timestamp()::STRING", &[])
+                    .query_one(&client.prepare_cached(CLUSTER_TS).await?, &[])
                     .await?;
                 let source_now: String = row.get(0);
                 let source_now = source_now
@@ -353,7 +357,7 @@ impl Db {
                 };
                 client.batch_execute(&begin).await?;
                 let row = client
-                    .query_one("SELECT cluster_logical_timestamp()::STRING", &[])
+                    .query_one(&client.prepare_cached(CLUSTER_TS).await?, &[])
                     .await?;
                 let text: String = row.get(0);
                 let ts = text
@@ -405,21 +409,14 @@ impl Db {
         let client = g.client();
         let fail = |e: tokio_postgres::Error| Attempt::Fail(TxError::Pg(e));
         client
-            .batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
-            .await
-            .map_err(fail)?;
-        client
-            .batch_execute("SAVEPOINT cockroach_restart")
+            .batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE; SAVEPOINT cockroach_restart")
             .await
             .map_err(fail)?;
         let out = loop {
             let attempt_id = transaction_id();
             let result = async {
                 let row = client
-                    .query_one(
-                        "SELECT (EXTRACT(EPOCH FROM now()) * 1000000000)::INT8::STRING",
-                        &[],
-                    )
+                    .query_one(&client.prepare_cached(TX_START_TS).await?, &[])
                     .await?;
                 let text: String = row.get(0);
                 let ts = text
@@ -434,7 +431,7 @@ impl Db {
                 let out = body(tx).await?;
                 client
                     .execute(
-                        "INSERT INTO transaction_markers (id, logical_id) VALUES ($1, $2)",
+                        &client.prepare_cached(INSERT_MARKER).await?,
                         &[&attempt_id, &tx_id],
                     )
                     .await?;
