@@ -485,20 +485,21 @@ async fn write_principal(tx: &Tx, sp: &StoredPrincipal, create: bool) -> Result<
         )
         .await?;
     }
-    for k in &sp.keys {
-        let (kvno, enctype, mkvno) = (i64::from(k.kvno), i64::from(k.enctype), i64::from(k.mkvno));
+    if !sp.keys.is_empty() {
+        let kvnos: Vec<i64> = sp.keys.iter().map(|k| i64::from(k.kvno)).collect();
+        let enctypes: Vec<i64> = sp.keys.iter().map(|k| i64::from(k.enctype)).collect();
+        let mkvnos: Vec<i64> = sp.keys.iter().map(|k| i64::from(k.mkvno)).collect();
+        let enc_keys: Vec<&[u8]> = sp.keys.iter().map(|k| k.enc_key.as_slice()).collect();
+        let salts: Vec<Option<&[u8]>> = sp.keys.iter().map(|k| k.salt.as_deref()).collect();
+        let s2kparams: Vec<Option<&[u8]>> =
+            sp.keys.iter().map(|k| k.s2kparams.as_deref()).collect();
         tx.execute(
             "INSERT INTO principal_keys (realm, name, kvno, enctype, mkvno, enc_key, salt, \
-             s2kparams) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             s2kparams) SELECT $1, $2, k.kvno, k.enctype, k.mkvno, k.enc_key, k.salt, \
+             k.s2kparams FROM unnest($3::INT8[], $4::INT8[], $5::INT8[], $6::BYTES[], \
+             $7::BYTES[], $8::BYTES[]) AS k (kvno, enctype, mkvno, enc_key, salt, s2kparams)",
             &[
-                &sp.realm,
-                &key,
-                &kvno,
-                &enctype,
-                &mkvno,
-                &k.enc_key,
-                &k.salt,
-                &k.s2kparams,
+                &sp.realm, &key, &kvnos, &enctypes, &mkvnos, &enc_keys, &salts, &s2kparams,
             ],
         )
         .await?;
