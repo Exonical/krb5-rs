@@ -484,16 +484,19 @@ impl<S: PrincipalStore> Kdc<S> {
             }
             _ => reply,
         };
-        if let Some(hit) = self.lookaside.check(request) {
-            let (reply, hit) = match hit {
-                Some(reply) => (datagram(reply), LookasideHit::Resent),
-                None => (Vec::new(), LookasideHit::Dropped),
-            };
-            let mut summary = RequestSummary::new(request, &reply, transport);
-            summary.lookaside = Some(hit);
-            return (reply, summary);
-        }
-        let pending = lookaside::InProgress::start(&self.lookaside, request, now.timestamp());
+        let pending = match lookaside::InProgress::start(&self.lookaside, request, now.timestamp())
+        {
+            Ok(pending) => pending,
+            Err(hit) => {
+                let (reply, hit) = match hit {
+                    Some(reply) => (datagram(reply), LookasideHit::Resent),
+                    None => (Vec::new(), LookasideHit::Dropped),
+                };
+                let mut summary = RequestSummary::new(request, &reply, transport);
+                summary.lookaside = Some(hit);
+                return (reply, summary);
+            }
+        };
         #[cfg(feature = "tokio")]
         let timer = std::sync::Arc::new(AtomicU64::new(0));
         #[cfg(feature = "tokio")]
