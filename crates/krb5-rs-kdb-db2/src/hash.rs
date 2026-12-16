@@ -248,7 +248,7 @@ impl Hash {
     /// Drop the page cache once it holds more than `max_pages` clean pages.
     pub fn trim_cache(&mut self, max_pages: usize) {
         if self.pages.len() > max_pages && self.dirty.is_empty() && !self.modified {
-            self.pages.clear();
+            self.pages = HashMap::new();
         }
     }
 
