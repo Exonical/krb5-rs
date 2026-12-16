@@ -46,6 +46,33 @@ impl Inner {
             self.total_size -= entry_size(req, e.reply.as_deref());
         }
     }
+
+    fn insert(&mut self, req: &[u8], reply: Option<&[u8]>, now: i64) {
+        let esize = entry_size(req, reply);
+        while let Some((_, key)) = self.queue.first_key_value() {
+            let e = &self.entries[key];
+            if now <= e.timein + STALE_TIME && self.total_size + esize <= MAX_SIZE {
+                break;
+            }
+            let key = key.clone();
+            self.discard(&key);
+        }
+        if self.entries.contains_key(req) {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.queue.insert(seq, req.to_vec());
+        self.entries.insert(
+            req.to_vec(),
+            Entry {
+                seq,
+                timein: now,
+                reply: reply.map(<[u8]>::to_vec),
+            },
+        );
+        self.total_size += esize;
+    }
 }
 
 /// The lookaside cache (`kdc_init_lookaside` .. `kdc_free_lookaside`).
@@ -55,7 +82,8 @@ pub(crate) struct Lookaside(Mutex<Inner>);
 impl Lookaside {
     /// `kdc_check_lookaside` (replay.c:165-186): `Some(None)` for a request
     /// still being processed.
-    pub(crate) fn check(&self, req: &[u8]) -> Option<Option<Vec<u8>>> {
+    #[cfg(test)]
+    fn check(&self, req: &[u8]) -> Option<Option<Vec<u8>>> {
         let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         inner.entries.get(req).map(|e| e.reply.clone())
     }
@@ -64,31 +92,10 @@ impl Lookaside {
     /// keep the total size bounded, then add `req`; `reply` is `None` while
     /// the request is being processed.
     pub(crate) fn insert(&self, req: &[u8], reply: Option<&[u8]>, now: i64) {
-        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let esize = entry_size(req, reply);
-        while let Some((_, key)) = inner.queue.first_key_value() {
-            let e = &inner.entries[key];
-            if now <= e.timein + STALE_TIME && inner.total_size + esize <= MAX_SIZE {
-                break;
-            }
-            let key = key.clone();
-            inner.discard(&key);
-        }
-        if inner.entries.contains_key(req) {
-            return;
-        }
-        let seq = inner.next_seq;
-        inner.next_seq += 1;
-        inner.queue.insert(seq, req.to_vec());
-        inner.entries.insert(
-            req.to_vec(),
-            Entry {
-                seq,
-                timein: now,
-                reply: reply.map(<[u8]>::to_vec),
-            },
-        );
-        inner.total_size += esize;
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req, reply, now);
     }
 
     /// `kdc_remove_lookaside` (replay.c:150-159).
@@ -109,9 +116,20 @@ pub(crate) struct InProgress<'a> {
 }
 
 impl<'a> InProgress<'a> {
-    pub(crate) fn start(cache: &'a Lookaside, req: &'a [u8], now: i64) -> Self {
-        cache.insert(req, None, now);
-        Self { cache, req }
+    /// [`Lookaside::check`] and, on a miss, add the in-progress entry under
+    /// the same lock, so concurrent copies of a request are processed once.
+    /// `Err` carries the hit.
+    pub(crate) fn start(
+        cache: &'a Lookaside,
+        req: &'a [u8],
+        now: i64,
+    ) -> Result<Self, Option<Vec<u8>>> {
+        let mut inner = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = inner.entries.get(req) {
+            return Err(e.reply.clone());
+        }
+        inner.insert(req, None, now);
+        Ok(Self { cache, req })
     }
 
     /// `finish_dispatch_cache` (dispatch.c:69-85): replace the in-progress
@@ -146,8 +164,9 @@ mod tests {
     fn test_lookaside_hit_and_in_progress() {
         let c = Lookaside::default();
         assert_eq!(c.check(b"req"), None);
-        let p = InProgress::start(&c, b"req", 100);
+        let p = InProgress::start(&c, b"req", 100).expect("miss");
         assert_eq!(c.check(b"req"), Some(None));
+        assert_eq!(InProgress::start(&c, b"req", 100).err(), Some(None));
         p.finish(b"rep", 101);
         assert_eq!(c.check(b"req"), Some(Some(b"rep".to_vec())));
         assert_eq!(c.check(b"other"), None);
@@ -156,7 +175,7 @@ mod tests {
     #[test]
     fn test_lookaside_abandoned_request() {
         let c = Lookaside::default();
-        drop(InProgress::start(&c, b"req", 100));
+        drop(InProgress::start(&c, b"req", 100).expect("miss"));
         assert_eq!(c.check(b"req"), None);
     }
 
