@@ -52,20 +52,17 @@ const QUEUE_DEPTH: usize = 1024;
 
 /// A request to the audit thread.
 enum Msg {
-    /// `audit_log_user_message`'s message type and text.
-    Event(u16, Vec<u8>),
+    /// `audit_log_user_message`'s message type, JSON and result.
+    Event(u16, Vec<u8>, bool),
     /// Answered once every earlier event has been sent.
     Flush(mpsc::SyncSender<()>),
 }
 
 /// `audit_simple`. The `audit_open` socket belongs to a dedicated thread
-/// that sends each event and waits for its acknowledgement, in order, so
-/// KDC requests neither share a lock nor wait on the kernel.
+/// that formats and sends each event and waits for its acknowledgement, in
+/// order, so KDC requests neither share a lock nor wait on the kernel.
 pub struct SimpleAudit {
     queue: mpsc::SyncSender<Msg>,
-    exe: String,
-    /// libaudit's `_get_tty`, read once: standard input does not change.
-    tty: Option<String>,
 }
 
 impl SimpleAudit {
@@ -79,16 +76,17 @@ impl SimpleAudit {
                 .map(|p| exe_field(p.as_os_str().as_bytes()))
                 .unwrap_or_else(|_| "\"?\"".into());
             let mut sock = linux::Netlink::open()?;
-            Self::start(exe, tty(), move |kind, msg| sock.send(kind, msg))
+            Self::start(exe, tty, move |kind, msg| sock.send(kind, msg))
         }
         #[cfg(not(target_os = "linux"))]
         None
     }
 
-    /// Spawns the audit thread, which hands each event to `send`.
+    /// Spawns the audit thread, which hands each event to `send`. `tty` is
+    /// read per event, as libaudit does: daemonizing replaces stdin.
     fn start(
         exe: String,
-        tty: Option<String>,
+        tty: impl Fn() -> Option<String> + Send + 'static,
         mut send: impl FnMut(u16, &[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Option<Self> {
         let (queue, rx) = mpsc::sync_channel(QUEUE_DEPTH);
@@ -97,7 +95,8 @@ impl SimpleAudit {
             .spawn(move || {
                 for m in rx {
                     match m {
-                        Msg::Event(kind, msg) => {
+                        Msg::Event(kind, json, success) => {
+                            let msg = user_message(&json, &exe, tty().as_deref(), success);
                             if let Err(e) = send(kind, &msg) {
                                 tracing::debug!("audit_log_user_message: {e}");
                             }
@@ -110,19 +109,18 @@ impl SimpleAudit {
             })
             .inspect_err(|e| tracing::error!("audit thread: {e}"))
             .ok()?;
-        Some(Self { queue, exe, tty })
+        Some(Self { queue })
     }
 
-    fn log(&self, kind: u16, json: &[u8], success: bool) {
-        let msg = user_message(json, &self.exe, self.tty.as_deref(), success);
+    fn log(&self, kind: u16, json: Vec<u8>, success: bool) {
         // A full queue blocks rather than dropping the event.
-        if let Err(TrySendError::Full(m)) = self.queue.try_send(Msg::Event(kind, msg)) {
+        if let Err(TrySendError::Full(m)) = self.queue.try_send(Msg::Event(kind, json, success)) {
             let _ = self.queue.send(m);
         }
     }
 
     /// Waits until every queued event has been sent.
-    fn flush(&self) {
+    fn flush_queue(&self) {
         let (done, wait) = mpsc::sync_channel(1);
         if self.queue.send(Msg::Flush(done)).is_ok() {
             let _ = wait.recv();
@@ -147,27 +145,30 @@ impl Audit for SimpleAudit {
         "simple"
     }
     fn kdc_start(&self, ok: bool) {
-        self.log(AUDIT_USER_START, &jenc::kdc_start(ok), ok);
+        self.log(AUDIT_USER_START, jenc::kdc_start(ok), ok);
     }
     fn kdc_stop(&self, ok: bool) {
-        self.log(AUDIT_USER_END, &jenc::kdc_stop(ok), ok);
+        self.log(AUDIT_USER_END, jenc::kdc_stop(ok), ok);
         // The KDC exits after kdc_stop; deliver everything first.
-        self.flush();
+        self.flush_queue();
+    }
+    fn flush(&self) {
+        self.flush_queue();
     }
     fn as_req(&self, ok: bool, st: &AuditState) {
-        self.log(AUDIT_USER_AUTH, &jenc::as_req(ok, st), ok);
+        self.log(AUDIT_USER_AUTH, jenc::as_req(ok, st), ok);
     }
     fn tgs_req(&self, ok: bool, st: &AuditState) {
-        self.log(AUDIT_USER_AUTH, &jenc::tgs_req(ok, st), ok);
+        self.log(AUDIT_USER_AUTH, jenc::tgs_req(ok, st), ok);
     }
     fn s4u2self(&self, ok: bool, st: &AuditState) {
-        self.log(AUDIT_USER_AUTH, &jenc::s4u2self(ok, st), ok);
+        self.log(AUDIT_USER_AUTH, jenc::s4u2self(ok, st), ok);
     }
     fn s4u2proxy(&self, ok: bool, st: &AuditState) {
-        self.log(AUDIT_USER_AUTH, &jenc::s4u2proxy(ok, st), ok);
+        self.log(AUDIT_USER_AUTH, jenc::s4u2proxy(ok, st), ok);
     }
     fn u2u(&self, ok: bool, st: &AuditState) {
-        self.log(AUDIT_USER_AUTH, &jenc::u2u(ok, st), ok);
+        self.log(AUDIT_USER_AUTH, jenc::u2u(ok, st), ok);
     }
 }
 
@@ -318,14 +319,18 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let sent = Arc::new(Mutex::new(Vec::new()));
         let log = sent.clone();
-        let a = SimpleAudit::start("x".into(), Some("pts/1".into()), move |kind, msg| {
-            log.lock().expect("lock").push((kind, msg.to_vec()));
-            Err(std::io::Error::other("ignored"))
-        })
+        let a = SimpleAudit::start(
+            "x".into(),
+            || Some("pts/1".into()),
+            move |kind, msg| {
+                log.lock().expect("lock").push((kind, msg.to_vec()));
+                Err(std::io::Error::other("ignored"))
+            },
+        )
         .expect("start");
         a.kdc_start(true);
         for i in 0..2 * QUEUE_DEPTH {
-            a.log(AUDIT_USER_AUTH, format!("{i}").as_bytes(), true);
+            a.log(AUDIT_USER_AUTH, format!("{i}").into_bytes(), true);
         }
         a.kdc_stop(false);
         let sent = sent.lock().expect("lock");
