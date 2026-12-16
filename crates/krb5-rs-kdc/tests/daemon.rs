@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use krb5_rs::kdc::kdb::admin::{Admin, PrincipalOptions};
-use krb5_rs::kdc::kdb::{master_key_from_password, write_stash, FileStore};
+use krb5_rs::kdc::kdb::{master_key_from_password, write_stash, FileStore, FRESHNESS_INTERVAL};
 use krb5_rs::kdc::{PrincipalStore, RealmConfig};
 use krb5_rs::profile::Profile;
 use krb5_rs::protocol::{
@@ -575,8 +575,10 @@ async fn lockout_policy_from_the_database_applies_in_the_daemon() {
     assert_eq!(attempt(daemon.tcp, "carol", "carol-pw").await, Err(18));
     daemon.wait_for_line("LOCKED_OUT: carol@");
 
-    // An administrator unlocks; the daemon sees it on its next request.
+    // An administrator unlocks; the daemon sees it once its cache's
+    // freshness window has passed.
     kdb_run(&conf, &["modprinc", "-unlock", "carol"], "");
+    tokio::time::sleep(FRESHNESS_INTERVAL).await;
     assert_eq!(attempt(daemon.tcp, "carol", "carol-pw").await, Ok(()));
     // alice (no policy) is unaffected by any of this.
     assert_eq!(attempt(daemon.tcp, "alice", PASSWORD).await, Ok(()));
